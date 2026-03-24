@@ -406,7 +406,13 @@ if orch_mode == "v2":
         "schema_version": 2,
         "session": session,
         "repo_root": repo_root,
+        "worktree": {
+            "enabled": bool(worktree_root or worktree_branch),
+            "root": worktree_root,
+            "branch": worktree_branch,
+        },
         "work_dir": work_dir_val,
+        "queue_dir": queue_dir_val,
         "oyabun": f"0.{oyabun}",
         "planner": f"0.{planner}",
         "architect": f"0.{architect}",

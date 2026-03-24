@@ -811,7 +811,8 @@ def _has_pending_implementers(sm: StateManager, cmd_id: str) -> bool:
             continue
         if _to_text(task_id) == resolved_cmd_id:
             continue
-        if _to_text(task_state.get("phase")).lower() == "implement":
+        phase = _to_text(task_state.get("phase")).lower()
+        if phase in ("implement", "design", "architect", "assigned"):
             return True
     return False
 

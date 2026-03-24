@@ -82,7 +82,7 @@ if _orch_root:
     sys.path.insert(0, os.path.join(_orch_root, "scripts", "lib"))
 else:
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
-from agent_config import load_agent_config, build_launch_command
+from agent_config import load_agent_config, build_launch_command, _parse_lightweight_yaml
 
 repo_root = os.environ["REPO_ROOT"]
 task_file = os.environ["TASK_FILE"]
@@ -100,24 +100,50 @@ sandbox = sandbox_match.group(1).strip('"\'') if sandbox_match else "workspace-w
 phase_match = re.search(r'^\s*phase:\s*(\S+)', content, re.MULTILINE)
 phase = phase_match.group(1).strip('"\'').lower() if phase_match else "implement"
 
+config_path_env = os.environ.get("YB_CONFIG_PATH", "").strip()
+if config_path_env:
+    if os.path.isabs(config_path_env):
+        config_path = config_path_env
+    else:
+        config_path = os.path.join(repo_root, config_path_env)
+else:
+    config_path = os.path.join(repo_root, ".yamibaito", "config.yaml")
+config_data = _parse_lightweight_yaml(config_path)
+orchestrator_cfg = config_data.get("orchestrator")
+orchestrator_mode = ""
+if isinstance(orchestrator_cfg, dict):
+    raw_mode = orchestrator_cfg.get("mode")
+    if raw_mode is not None:
+        orchestrator_mode = str(raw_mode).strip().lower()
+
 # Read work_dir from panes.json
 panes_path = os.path.join(repo_root, ".yamibaito", f"panes{panes_suffix}.json")
 work_dir = repo_root  # default
-is_v2_mode = False
+panes_data = {}
+is_v2_mode = orchestrator_mode == "v2"
 if os.path.exists(panes_path):
     try:
         with open(panes_path, "r", encoding="utf-8") as f:
             panes_data = json_mod.load(f)
         if isinstance(panes_data, dict):
             work_dir = panes_data.get("work_dir", repo_root)
-            is_v2_mode = ("v2_roles" in panes_data) or ("planner" in panes_data)
+        else:
+            panes_data = {}
     except (json_mod.JSONDecodeError, OSError):
         pass
 if not isinstance(work_dir, str) or not work_dir or not os.path.isdir(work_dir):
     work_dir = repo_root
 
-config_path = os.path.join(repo_root, ".yamibaito", "config.yaml")
-role = "review" if phase == "review" else "worker"
+if is_v2_mode:
+    phase_to_role = {
+        "implement": "implementer",
+        "review": "reviewer",
+        "quality_gate": "quality_gate",
+        "quality-gate": "quality_gate",
+    }
+    role = phase_to_role.get(phase, "worker")
+else:
+    role = "review" if phase == "review" else "worker"
 agent_cfg = load_agent_config(config_path, role)
 cmd = build_launch_command(agent_cfg, sandbox=sandbox)
 proc = subprocess.Popen(
@@ -147,6 +173,18 @@ if is_v2_mode:
     signal_task_id = _clean_yaml_value(task_id_match.group(1) if task_id_match else None) or "unknown"
     signal_phase = (_clean_yaml_value(signal_phase_match.group(1) if signal_phase_match else None) or "implement").lower()
     signal_worker_id = _clean_yaml_value(worker_match.group(1) if worker_match else None)
+    fallback_worker_id = os.path.splitext(os.path.basename(task_file))[0]
+    resolved_worker_id = signal_worker_id or fallback_worker_id
+    pane_id = ""
+    workers = panes_data.get("workers", {}) if isinstance(panes_data, dict) else {}
+    if isinstance(workers, dict) and resolved_worker_id:
+        worker_pane = workers.get(resolved_worker_id)
+        if isinstance(worker_pane, str):
+            pane_id = worker_pane.strip()
+    if not pane_id and signal_phase in ("quality_gate", "quality-gate") and isinstance(panes_data, dict):
+        quality_gate_pane = panes_data.get("quality_gate") or panes_data.get("quality-gate")
+        if isinstance(quality_gate_pane, str):
+            pane_id = quality_gate_pane.strip()
 
     if signal_phase == "implement":
         if exit_code == 0:
@@ -160,7 +198,6 @@ if is_v2_mode:
             if signal_worker_id:
                 signal["worker_id"] = signal_worker_id
             else:
-                fallback_worker_id = os.path.splitext(os.path.basename(task_file))[0]
                 if fallback_worker_id:
                     signal["worker_id"] = fallback_worker_id
         else:
@@ -195,14 +232,35 @@ if is_v2_mode:
             }
         print(json_mod.dumps(signal), flush=True)
     elif signal_phase in ("quality_gate", "quality-gate"):
+        agent_result = "approve"
+        agent_reason = "gate passed"
         if exit_code == 0:
+            # エージェント出力から実際の判定を抽出
+            try:
+                cap = subprocess.check_output(
+                    ["tmux", "capture-pane", "-t", pane_id, "-p", "-S", "-50"],
+                    text=True, timeout=5,
+                ) if pane_id else ""
+            except Exception:
+                cap = ""
+            for line in reversed(cap.strip().splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        obj = json_mod.loads(line)
+                        if "result" in obj and obj["result"] in ("approve", "rework"):
+                            agent_result = obj["result"]
+                            agent_reason = obj.get("reason", agent_reason)
+                            break
+                    except json_mod.JSONDecodeError:
+                        continue
             signal = {
                 "mission": "completed",
                 "ts_ms": int(time.time() * 1000),
                 "task_id": signal_task_id,
                 "role": "quality-gate",
-                "result": "approve",
-                "reason": "gate passed",
+                "result": agent_result,
+                "reason": agent_reason,
             }
         else:
             signal = {

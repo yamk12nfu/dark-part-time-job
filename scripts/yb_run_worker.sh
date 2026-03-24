@@ -73,7 +73,8 @@ if [ ! -f "$task_file" ]; then
 fi
 
 REPO_ROOT="$repo_root" TASK_FILE="$task_file" ORCH_ROOT="$ORCH_ROOT" PANES_SUFFIX="$session_suffix" SESSION_ID="$session_id" python3 - <<'PY'
-import os, sys, subprocess, json, re
+import os, sys, subprocess, re, time
+import json as json_mod
 
 # Add scripts/lib to path for agent_config
 _orch_root = os.environ.get("ORCH_ROOT", "")
@@ -102,13 +103,15 @@ phase = phase_match.group(1).strip('"\'').lower() if phase_match else "implement
 # Read work_dir from panes.json
 panes_path = os.path.join(repo_root, ".yamibaito", f"panes{panes_suffix}.json")
 work_dir = repo_root  # default
+is_v2_mode = False
 if os.path.exists(panes_path):
     try:
         with open(panes_path, "r", encoding="utf-8") as f:
-            panes_data = json.load(f)
+            panes_data = json_mod.load(f)
         if isinstance(panes_data, dict):
             work_dir = panes_data.get("work_dir", repo_root)
-    except (json.JSONDecodeError, OSError):
+            is_v2_mode = ("v2_roles" in panes_data) or ("planner" in panes_data)
+    except (json_mod.JSONDecodeError, OSError):
         pass
 if not isinstance(work_dir, str) or not work_dir or not os.path.isdir(work_dir):
     work_dir = repo_root
@@ -128,24 +131,108 @@ proc = subprocess.Popen(
 proc.communicate(content)
 exit_code = proc.returncode
 
-try:
-    with open(panes_path, "r", encoding="utf-8") as f:
-        panes = json.load(f)
-    if isinstance(panes, dict):
-        workers = panes.get("workers", {})
-        if isinstance(workers, dict):
-            session = panes.get("session")
-            waka = panes.get("waka")
-            if session and waka:
-                notify = "worker finished; please run: yb collect --repo " + repo_root
-                if session_id:
-                    notify += " --session " + session_id
-                subprocess.run(["tmux", "send-keys", "-t", f"{session}:{waka}", notify], check=False)
-                subprocess.run(["tmux", "send-keys", "-t", f"{session}:{waka}", "Enter"], check=False)
-except FileNotFoundError:
-    pass
-except json.JSONDecodeError:
-    pass
+if is_v2_mode:
+    def _clean_yaml_value(val):
+        if val is None:
+            return None
+        cleaned = val.strip().strip("'\"")
+        if cleaned.lower() in ("null", "~", ""):
+            return None
+        return cleaned
+
+    task_id_match = re.search(r'^\s*task_id:\s*(.*?)\s*$', content, re.MULTILINE)
+    signal_phase_match = re.search(r'^\s*phase:\s*(.*?)\s*$', content, re.MULTILINE)
+    worker_match = re.search(r'^\s*assigned_to:\s*(.*?)\s*$', content, re.MULTILINE)
+
+    signal_task_id = _clean_yaml_value(task_id_match.group(1) if task_id_match else None) or "unknown"
+    signal_phase = (_clean_yaml_value(signal_phase_match.group(1) if signal_phase_match else None) or "implement").lower()
+    signal_worker_id = _clean_yaml_value(worker_match.group(1) if worker_match else None)
+
+    if signal_phase == "implement":
+        if exit_code == 0:
+            signal = {
+                "mission": "completed",
+                "ts_ms": int(time.time() * 1000),
+                "task_id": signal_task_id,
+                "role": "implementer",
+                "status": "done",
+            }
+            if signal_worker_id:
+                signal["worker_id"] = signal_worker_id
+            else:
+                fallback_worker_id = os.path.splitext(os.path.basename(task_file))[0]
+                if fallback_worker_id:
+                    signal["worker_id"] = fallback_worker_id
+        else:
+            signal = {
+                "mission": "error",
+                "ts_ms": int(time.time() * 1000),
+                "task_id": signal_task_id,
+                "role": "implementer",
+                "status": "needs_architect",
+                "reason": f"process exited with code {exit_code}",
+            }
+        print(json_mod.dumps(signal), flush=True)
+    elif signal_phase == "review":
+        if exit_code == 0:
+            signal = {
+                "mission": "completed",
+                "ts_ms": int(time.time() * 1000),
+                "task_id": signal_task_id,
+                "role": "reviewer",
+                "status": "done",
+                "findings": [],
+                "recommendation": "approve",
+            }
+        else:
+            signal = {
+                "mission": "error",
+                "ts_ms": int(time.time() * 1000),
+                "task_id": signal_task_id,
+                "role": "reviewer",
+                "status": "review_input_error",
+                "reason": f"process exited with code {exit_code}",
+            }
+        print(json_mod.dumps(signal), flush=True)
+    elif signal_phase in ("quality_gate", "quality-gate"):
+        if exit_code == 0:
+            signal = {
+                "mission": "completed",
+                "ts_ms": int(time.time() * 1000),
+                "task_id": signal_task_id,
+                "role": "quality-gate",
+                "result": "approve",
+                "reason": "gate passed",
+            }
+        else:
+            signal = {
+                "mission": "error",
+                "ts_ms": int(time.time() * 1000),
+                "task_id": signal_task_id,
+                "role": "quality-gate",
+                "status": "gate_blocked",
+                "reason": f"process exited with code {exit_code}",
+            }
+        print(json_mod.dumps(signal), flush=True)
+else:
+    try:
+        with open(panes_path, "r", encoding="utf-8") as f:
+            panes = json_mod.load(f)
+        if isinstance(panes, dict):
+            workers = panes.get("workers", {})
+            if isinstance(workers, dict):
+                session = panes.get("session")
+                waka = panes.get("waka")
+                if session and waka:
+                    notify = "worker finished; please run: yb collect --repo " + repo_root
+                    if session_id:
+                        notify += " --session " + session_id
+                    subprocess.run(["tmux", "send-keys", "-t", f"{session}:{waka}", notify], check=False)
+                    subprocess.run(["tmux", "send-keys", "-t", f"{session}:{waka}", "Enter"], check=False)
+    except FileNotFoundError:
+        pass
+    except json_mod.JSONDecodeError:
+        pass
 
 sys.exit(exit_code)
 PY

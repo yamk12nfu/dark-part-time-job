@@ -14,7 +14,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from agent_config import (
     CLI_PRESETS,
+    DEFAULT_INITIAL_MESSAGE,
     LEGACY_DEFAULTS,
+    V2_ROLE_DEFAULTS,
+    _default_cli_for_role,
+    _default_mode_for_role,
     _should_inject_model,
     _is_missing,
     build_initial_message,
@@ -115,6 +119,565 @@ class TestAgentConfig(unittest.TestCase):
         self.assertIn("codex", worker_cfg.get("command", ""))
         self.assertIn("claude", plan_cfg.get("command", ""))
         self.assertIn("codex", plan_review_cfg.get("command", ""))
+
+    def test_v2_role_defaults(self):
+        self.assertEqual(
+            V2_ROLE_DEFAULTS,
+            {
+                "planner": "claude",
+                "architect": "claude",
+                "implementer": "claude",
+                "reviewer": "claude",
+                "quality_gate": "claude",
+            },
+        )
+
+    def test_v2_planner_default_cli(self):
+        self.assertEqual(_default_cli_for_role("planner"), "claude")
+
+    def test_v2_architect_default_cli(self):
+        self.assertEqual(_default_cli_for_role("architect"), "claude")
+
+    def test_v2_implementer_default_cli(self):
+        self.assertEqual(_default_cli_for_role("implementer"), "claude")
+
+    def test_v2_reviewer_default_cli(self):
+        self.assertEqual(_default_cli_for_role("reviewer"), "claude")
+
+    def test_v2_quality_gate_default_cli(self):
+        self.assertEqual(_default_cli_for_role("quality_gate"), "claude")
+
+    def test_v2_planner_default_mode(self):
+        self.assertEqual(_default_mode_for_role("planner"), "interactive")
+
+    def test_v2_architect_default_mode(self):
+        self.assertEqual(_default_mode_for_role("architect"), "interactive")
+
+    def test_v2_implementer_default_mode(self):
+        self.assertEqual(_default_mode_for_role("implementer"), "batch_stdin")
+
+    def test_v2_reviewer_default_mode(self):
+        self.assertEqual(_default_mode_for_role("reviewer"), "batch_stdin")
+
+    def test_v2_quality_gate_default_mode(self):
+        self.assertEqual(_default_mode_for_role("quality_gate"), "batch_stdin")
+
+    def test_v2_roles_default_cli_and_mode(self):
+        path = self._write_temp_config(
+            """
+            workers:
+              codex_count: 5
+            """
+        )
+        expected = {
+            "planner": "interactive",
+            "architect": "interactive",
+            "implementer": "batch_stdin",
+            "reviewer": "batch_stdin",
+            "quality_gate": "batch_stdin",
+        }
+
+        for role, expected_mode in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(cfg.get("mode"), expected_mode)
+                if expected_mode == "interactive":
+                    self.assertEqual(cfg.get("command"), "claude --dangerously-skip-permissions")
+                else:
+                    self.assertEqual(cfg.get("command"), "claude --dangerously-skip-permissions -p")
+
+    def test_v2_roles_empty_sections_use_default_cli_and_mode(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              planner:
+              architect:
+              implementer:
+              reviewer:
+              quality_gate:
+            """
+        )
+        expected = {
+            "planner": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+            },
+            "architect": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+            },
+            "implementer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+            },
+            "reviewer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+            },
+            "quality_gate": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+            },
+        }
+
+        for role, expected_cfg in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(cfg.get("mode"), expected_cfg["mode"])
+                self.assertEqual(cfg.get("command"), expected_cfg["command"])
+
+    def test_v2_roles_defaults_without_config_file_build_launch_command(self):
+        fd, missing_path = tempfile.mkstemp(suffix=".yaml", prefix="agent_cfg_missing_v2_")
+        os.close(fd)
+        os.remove(missing_path)
+        self.addCleanup(lambda p=missing_path: os.path.exists(p) and os.remove(p))
+
+        expected = {
+            "planner": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+                "launch": ["claude", "--dangerously-skip-permissions"],
+            },
+            "architect": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+                "launch": ["claude", "--dangerously-skip-permissions"],
+            },
+            "implementer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+            "reviewer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+            "quality_gate": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+        }
+
+        for role, expected_cfg in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(missing_path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(cfg.get("mode"), expected_cfg["mode"])
+                self.assertEqual(cfg.get("command"), expected_cfg["command"])
+                self.assertEqual(build_launch_command(cfg), expected_cfg["launch"])
+
+    def test_v2_roles_default_cli_and_mode_with_worker_override_present(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              worker:
+                cli: codex
+            codex:
+              sandbox: danger-full-access
+              model: high
+            """
+        )
+
+        expected = {
+            "planner": "interactive",
+            "architect": "interactive",
+            "implementer": "batch_stdin",
+            "reviewer": "batch_stdin",
+            "quality_gate": "batch_stdin",
+        }
+
+        for role, expected_mode in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(cfg.get("mode"), expected_mode)
+                self.assertEqual(get_cli_binary(cfg), "claude")
+
+    def test_v2_roles_custom_cli_without_command_falls_back_to_defaults(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              planner:
+                cli: custom
+                mode: batch_stdin
+              architect:
+                cli: custom
+                mode: batch_stdin
+              implementer:
+                cli: custom
+                mode: interactive
+              reviewer:
+                cli: custom
+                mode: interactive
+              quality_gate:
+                cli: custom
+                mode: interactive
+            """
+        )
+        expected = {
+            "planner": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+                "launch": ["claude", "--dangerously-skip-permissions"],
+            },
+            "architect": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+                "launch": ["claude", "--dangerously-skip-permissions"],
+            },
+            "implementer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+            "reviewer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+            "quality_gate": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+        }
+
+        for role, expected_cfg in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(cfg.get("mode"), expected_cfg["mode"])
+                self.assertEqual(cfg.get("command"), expected_cfg["command"])
+                self.assertEqual(build_launch_command(cfg), expected_cfg["launch"])
+                self.assertEqual(cfg.get("model_flag"), "--model")
+                self.assertEqual(cfg.get("initial_message"), DEFAULT_INITIAL_MESSAGE)
+
+    def test_v2_roles_unknown_cli_falls_back_to_default_cli_and_mode(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              planner:
+                cli: unknown_cli
+                mode: batch_stdin
+              architect:
+                cli: unknown_cli
+                mode: batch_stdin
+              implementer:
+                cli: unknown_cli
+                mode: interactive
+              reviewer:
+                cli: unknown_cli
+                mode: interactive
+              quality_gate:
+                cli: unknown_cli
+                mode: interactive
+            """
+        )
+        expected = {
+            "planner": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+                "launch": ["claude", "--dangerously-skip-permissions"],
+            },
+            "architect": {
+                "mode": "interactive",
+                "command": "claude --dangerously-skip-permissions",
+                "launch": ["claude", "--dangerously-skip-permissions"],
+            },
+            "implementer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+            "reviewer": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+            "quality_gate": {
+                "mode": "batch_stdin",
+                "command": "claude --dangerously-skip-permissions -p",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p"],
+            },
+        }
+
+        for role, expected_cfg in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(cfg.get("mode"), expected_cfg["mode"])
+                self.assertEqual(cfg.get("command"), expected_cfg["command"])
+                self.assertEqual(build_launch_command(cfg), expected_cfg["launch"])
+
+    def test_v2_roles_explicit_cli_override_keeps_role_default_mode(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              planner:
+                cli: codex
+              architect:
+                cli: codex
+              implementer:
+                cli: gemini
+              reviewer:
+                cli: gemini
+              quality_gate:
+                cli: codex
+            """
+        )
+        expected = {
+            "planner": {
+                "cli": "codex",
+                "mode": "interactive",
+                "command": "codex --dangerously-bypass-approvals-and-sandbox",
+                "launch": ["codex", "--dangerously-bypass-approvals-and-sandbox"],
+            },
+            "architect": {
+                "cli": "codex",
+                "mode": "interactive",
+                "command": "codex --dangerously-bypass-approvals-and-sandbox",
+                "launch": ["codex", "--dangerously-bypass-approvals-and-sandbox"],
+            },
+            "implementer": {
+                "cli": "gemini",
+                "mode": "batch_stdin",
+                "command": "gemini",
+                "launch": ["gemini"],
+            },
+            "reviewer": {
+                "cli": "gemini",
+                "mode": "batch_stdin",
+                "command": "gemini",
+                "launch": ["gemini"],
+            },
+            "quality_gate": {
+                "cli": "codex",
+                "mode": "batch_stdin",
+                "command": "codex exec --sandbox {sandbox} -",
+                "launch": ["codex", "exec", "--sandbox", "workspace-write", "-"],
+            },
+        }
+
+        for role, expected_cfg in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), expected_cfg["cli"])
+                self.assertEqual(cfg.get("mode"), expected_cfg["mode"])
+                self.assertEqual(cfg.get("command"), expected_cfg["command"])
+                self.assertEqual(build_launch_command(cfg), expected_cfg["launch"])
+
+    def test_v2_roles_only_sandbox_inherits_from_codex_section(self):
+        path = self._write_temp_config(
+            """
+            codex:
+              sandbox: danger-full-access
+              approval: never
+              model: high
+              web_search: true
+            """
+        )
+        expected_modes = {
+            "planner": "interactive",
+            "architect": "interactive",
+            "implementer": "batch_stdin",
+            "reviewer": "batch_stdin",
+            "quality_gate": "batch_stdin",
+        }
+
+        for role, expected_mode in expected_modes.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(cfg.get("mode"), expected_mode)
+                self.assertEqual(cfg.get("sandbox"), "danger-full-access")
+                self.assertIsNone(cfg.get("approval"))
+                self.assertIsNone(cfg.get("model"))
+                self.assertIsNone(cfg.get("web_search"))
+
+    def test_v2_roles_default_sandbox_approval_model_web_search(self):
+        path = self._write_temp_config(
+            """
+            workers:
+              codex_count: 5
+            """
+        )
+        expected_modes = {
+            "planner": "interactive",
+            "architect": "interactive",
+            "implementer": "batch_stdin",
+            "reviewer": "batch_stdin",
+            "quality_gate": "batch_stdin",
+        }
+
+        for role, expected_mode in expected_modes.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("mode"), expected_mode)
+                self.assertEqual(cfg.get("sandbox"), "workspace-write")
+                self.assertIsNone(cfg.get("approval"))
+                self.assertIsNone(cfg.get("model"))
+                self.assertIsNone(cfg.get("web_search"))
+
+    def test_v2_roles_default_get_cli_binary_is_claude(self):
+        path = self._write_temp_config(
+            """
+            workers:
+              codex_count: 5
+            """
+        )
+        roles = ["planner", "architect", "implementer", "reviewer", "quality_gate"]
+
+        for role in roles:
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("cli"), "claude")
+                self.assertEqual(get_cli_binary(cfg), "claude")
+
+    def test_v2_roles_default_initial_message_template_expands(self):
+        path = self._write_temp_config(
+            """
+            workers:
+              codex_count: 5
+            """
+        )
+        prompt_path = "/tmp/v2_role_prompt.md"
+        roles = ["planner", "architect", "implementer", "reviewer", "quality_gate"]
+
+        for role in roles:
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                message = build_initial_message(cfg, prompt_path=prompt_path, role=role)
+                self.assertEqual(
+                    message,
+                    DEFAULT_INITIAL_MESSAGE.format(prompt_path=prompt_path, role=role),
+                )
+
+    def test_v2_roles_model_injection_respects_mode(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              planner:
+                model: sonnet
+              architect:
+                model: opus
+              implementer:
+                model: haiku
+              reviewer:
+                model: sonnet
+              quality_gate:
+                model: opus
+            """
+        )
+        expected = {
+            "planner": {
+                "mode": "interactive",
+                "launch": ["claude", "--dangerously-skip-permissions", "--model", "sonnet"],
+            },
+            "architect": {
+                "mode": "interactive",
+                "launch": ["claude", "--dangerously-skip-permissions", "--model", "opus"],
+            },
+            "implementer": {
+                "mode": "batch_stdin",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p", "--model", "haiku"],
+            },
+            "reviewer": {
+                "mode": "batch_stdin",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p", "--model", "sonnet"],
+            },
+            "quality_gate": {
+                "mode": "batch_stdin",
+                "launch": ["claude", "--dangerously-skip-permissions", "-p", "--model", "opus"],
+            },
+        }
+
+        for role, expected_cfg in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                self.assertEqual(cfg.get("mode"), expected_cfg["mode"])
+                self.assertEqual(build_launch_command(cfg), expected_cfg["launch"])
+
+    def test_v2_roles_codex_model_injection_position_by_mode(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              planner:
+                cli: codex
+                model: o3-planner
+              architect:
+                cli: codex
+                model: o3-architect
+              implementer:
+                cli: codex
+                model: o3-implementer
+              reviewer:
+                cli: codex
+                model: o3-reviewer
+              quality_gate:
+                cli: codex
+                model: o3-quality-gate
+            """
+        )
+        expected = {
+            "planner": {"mode": "interactive", "model": "o3-planner"},
+            "architect": {"mode": "interactive", "model": "o3-architect"},
+            "implementer": {"mode": "batch_stdin", "model": "o3-implementer"},
+            "reviewer": {"mode": "batch_stdin", "model": "o3-reviewer"},
+            "quality_gate": {"mode": "batch_stdin", "model": "o3-quality-gate"},
+        }
+
+        for role, expected_cfg in expected.items():
+            with self.subTest(role=role):
+                cfg = load_agent_config(path, role)
+                launch = build_launch_command(cfg)
+                model_index = launch.index("--model")
+
+                self.assertEqual(cfg.get("mode"), expected_cfg["mode"])
+                self.assertEqual(launch[model_index + 1], expected_cfg["model"])
+
+                if expected_cfg["mode"] == "interactive":
+                    self.assertNotEqual(launch[-1], "-")
+                    self.assertEqual(model_index, len(launch) - 2)
+                else:
+                    self.assertEqual(launch[-1], "-")
+                    self.assertEqual(model_index, len(launch) - 3)
+
+    def test_v2_reviewer_does_not_fallback_to_worker(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              worker:
+                cli: codex
+            """
+        )
+        reviewer_cfg = load_agent_config(path, "reviewer")
+        worker_cfg = load_agent_config(path, "worker")
+
+        self.assertEqual(reviewer_cfg.get("cli"), "claude")
+        self.assertEqual(reviewer_cfg.get("mode"), "batch_stdin")
+        self.assertEqual(reviewer_cfg.get("command"), "claude --dangerously-skip-permissions -p")
+        self.assertEqual(worker_cfg.get("cli"), "codex")
+        self.assertNotEqual(reviewer_cfg.get("command"), worker_cfg.get("command"))
+
+    def test_v2_defaults_unregistered_role_fallback_chain(self):
+        path = self._write_temp_config(
+            """
+            agents:
+              unknown_role:
+                initial_message: "hello"
+            """
+        )
+        review_cfg = load_agent_config(path, "review")
+        unknown_cfg = load_agent_config(path, "unknown_role_2")
+
+        self.assertEqual(review_cfg.get("cli"), "codex")
+        self.assertIn("codex", review_cfg.get("command", ""))
+        self.assertEqual(unknown_cfg.get("cli"), "claude")
+        self.assertIn("claude", unknown_cfg.get("command", ""))
 
     def test_worker_count(self):
         path_with_count = self._write_temp_config(

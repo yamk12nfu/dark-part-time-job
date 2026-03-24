@@ -633,9 +633,11 @@ def _collect_tasks_for_cmd(queue_dir: str, cmd_id: str) -> List[Dict[str, Any]]:
 def _derive_cmd_id(task_id: str) -> str:
     marker = "_task_"
     idx = task_id.find(marker)
-    if idx <= 0:
-        return ""
-    return task_id[:idx]
+    if idx > 0:
+        return task_id[:idx]
+    if re.match(r"^cmd_\d+$", task_id):
+        return task_id
+    return ""
 
 
 def _safe_log_signal(logger: EventLogger, task_id: str, role: str, sig_hash: str, accepted: bool) -> None:
@@ -686,20 +688,90 @@ def _safe_log_escalation(logger: EventLogger, task_id: str, reason: str, target:
         _log("warn", f"event_logger.log_escalation failed: {exc}")
 
 
-def _worker_from_pane(panes: Dict[str, Any], pane_id: str) -> str:
+def _get_named_pane(panes: Dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = panes.get(key)
+        if not isinstance(value, str):
+            continue
+        pane_id = _to_text(value)
+        if pane_id:
+            return pane_id
+    return ""
+
+
+def _build_monitor_panes(panes: Dict[str, Any], mode: str) -> Dict[str, str]:
+    monitor_panes: Dict[str, str] = {}
+    seen_panes: set[str] = set()
+
+    def _add(identifier: str, pane_value: Any) -> None:
+        resolved_identifier = _to_text(identifier)
+        pane_id = _to_text(pane_value)
+        if not resolved_identifier or not pane_id or pane_id in seen_panes:
+            return
+        monitor_panes[resolved_identifier] = pane_id
+        seen_panes.add(pane_id)
+
     workers = panes.get("workers")
-    if not isinstance(workers, dict):
+    if isinstance(workers, dict):
+        for worker_id in sorted(workers.keys()):
+            _add(_to_text(worker_id), workers.get(worker_id))
+
+    if mode != MODE_V2:
+        return monitor_panes
+
+    _add(ROLE_PLANNER, _get_named_pane(panes, "planner"))
+    _add(ROLE_ARCHITECT, _get_named_pane(panes, "architect"))
+
+    implementers = panes.get("implementers")
+    if isinstance(implementers, dict):
+        for implementer_id in sorted(implementers.keys()):
+            _add(_to_text(implementer_id), implementers.get(implementer_id))
+
+    _add(ROLE_REVIEWER, _get_named_pane(panes, "reviewer"))
+    _add(ROLE_QUALITY_GATE, _get_named_pane(panes, "quality_gate", ROLE_QUALITY_GATE))
+    return monitor_panes
+
+
+def _worker_from_pane(panes: Dict[str, Any], pane_id: str) -> str:
+    target_pane = _to_text(pane_id)
+    if not target_pane:
         return ""
-    for worker_id, worker_pane in workers.items():
-        if _to_text(worker_pane) == pane_id:
-            return _to_text(worker_id)
+
+    workers = panes.get("workers")
+    if isinstance(workers, dict):
+        for worker_id, worker_pane in workers.items():
+            if _to_text(worker_pane) == target_pane:
+                return _to_text(worker_id)
+
+    implementers = panes.get("implementers")
+    if isinstance(implementers, dict):
+        for implementer_id, implementer_pane in implementers.items():
+            if _to_text(implementer_pane) == target_pane:
+                return _to_text(implementer_id)
+
+    v2_role_panes = {
+        ROLE_PLANNER: _get_named_pane(panes, "planner"),
+        ROLE_ARCHITECT: _get_named_pane(panes, "architect"),
+        ROLE_REVIEWER: _get_named_pane(panes, "reviewer"),
+        ROLE_QUALITY_GATE: _get_named_pane(panes, "quality_gate", ROLE_QUALITY_GATE),
+    }
+    for role_id, role_pane in v2_role_panes.items():
+        if role_pane == target_pane:
+            return role_id
     return ""
 
 
 def _resolve_target_pane(panes: Dict[str, Any], role: str, assigned_worker: str) -> str:
+    implementers = panes.get("implementers")
     workers = panes.get("workers")
-    if role == ROLE_IMPLEMENTER and isinstance(workers, dict) and assigned_worker:
-        return _to_text(workers.get(assigned_worker))
+    if role == ROLE_IMPLEMENTER and assigned_worker:
+        if isinstance(implementers, dict):
+            implementer_pane = _to_text(implementers.get(assigned_worker))
+            if implementer_pane:
+                return implementer_pane
+        if isinstance(workers, dict):
+            return _to_text(workers.get(assigned_worker))
+        return ""
 
     candidates = [role, role.replace("-", "_"), role.replace("_", "-")]
     for key in candidates:
@@ -707,6 +779,60 @@ def _resolve_target_pane(panes: Dict[str, Any], role: str, assigned_worker: str)
         if value:
             return value
     return ""
+
+
+def _get_all_task_states(sm: StateManager) -> Dict[str, Dict[str, Any]]:
+    get_all = getattr(sm, "get_all_task_states", None)
+    if callable(get_all):
+        try:
+            all_states = get_all()
+        except Exception as exc:
+            _log("warn", f"failed to read all task states via get_all_task_states: {exc}")
+            all_states = {}
+        if isinstance(all_states, dict):
+            return {k: v for k, v in all_states.items() if isinstance(v, dict)}
+
+    state = getattr(sm, "state", None)
+    if not isinstance(state, dict):
+        return {}
+    raw_task_states = state.get("taskState")
+    if not isinstance(raw_task_states, dict):
+        return {}
+    return {k: v for k, v in raw_task_states.items() if isinstance(v, dict)}
+
+
+def _has_pending_implementers(sm: StateManager, cmd_id: str) -> bool:
+    resolved_cmd_id = _to_text(cmd_id)
+    if not resolved_cmd_id or resolved_cmd_id == "unknown_cmd":
+        return False
+
+    for task_id, task_state in _get_all_task_states(sm).items():
+        if _to_text(task_state.get("cmd_id")) != resolved_cmd_id:
+            continue
+        if _to_text(task_id) == resolved_cmd_id:
+            continue
+        if _to_text(task_state.get("phase")).lower() == "implement":
+            return True
+    return False
+
+
+def _collect_task_ids_by_phase(sm: StateManager, cmd_id: str, phase: str) -> List[str]:
+    resolved_cmd_id = _to_text(cmd_id)
+    target_phase = _to_text(phase).lower()
+    if not resolved_cmd_id or resolved_cmd_id == "unknown_cmd" or not target_phase:
+        return []
+
+    task_ids: List[str] = []
+    for task_id, task_state in _get_all_task_states(sm).items():
+        if _to_text(task_state.get("cmd_id")) != resolved_cmd_id:
+            continue
+        if _to_text(task_state.get("phase")).lower() != target_phase:
+            continue
+        task_text = _to_text(task_id)
+        if task_text:
+            task_ids.append(task_text)
+
+    return sorted(set(task_ids))
 
 
 def _phase_is_consistent(task_state: Optional[Dict[str, Any]], signal_dict: Dict[str, Any]) -> bool:
@@ -738,7 +864,7 @@ def _phase_is_consistent(task_state: Optional[Dict[str, Any]], signal_dict: Dict
 
 
 def _capture_pane_tail(tmux_session: str, pane_id: str) -> Optional[str]:
-    cmd = ["tmux", "capture-pane", "-t", f"{tmux_session}:{pane_id}", "-p", "-S", f"-{MAX_CAPTURE_LINES}"]
+    cmd = ["tmux", "capture-pane", "-t", f"{tmux_session}:{pane_id}", "-p", "-J", "-S", f"-{MAX_CAPTURE_LINES}"]
     for attempt in range(1, CAPTURE_PANE_RETRY_MAX + 1):
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -972,13 +1098,14 @@ def _apply_transition(
         cmd_id = "unknown_cmd"
 
     if role == ROLE_PLANNER and mission == "completed" and status == STATUS_TASKS_READY:
+        default_routing_policy = MODE_V2 if mode == MODE_V2 else MODE_LEGACY
         task_entries = _collect_tasks_for_cmd(queue_dir, cmd_id)
         if not task_entries and task_id:
             _log(
                 "warn",
                 (
                     "planner tasks_ready fallback created synthetic task entry with "
-                    f"legacy routing (fail-closed): cmd_id={cmd_id} task_id={task_id}"
+                    f"{default_routing_policy} routing (fail-closed): cmd_id={cmd_id} task_id={task_id}"
                 ),
             )
             task_entries = [
@@ -987,7 +1114,7 @@ def _apply_transition(
                     "parent_cmd_id": cmd_id,
                     "assigned_to": assigned_worker,
                     "needs_architect": _to_bool(signal_dict.get("needs_architect"), False),
-                    "routing_policy": MODE_LEGACY,
+                    "routing_policy": default_routing_policy,
                     "routing_policy_explicit": False,
                     "status": "assigned",
                 }
@@ -999,10 +1126,16 @@ def _apply_transition(
             if not target_task_id:
                 continue
             entry_state = sm.get_task_state(target_task_id) or {}
+            entry_state_routing_policy = _normalize_routing_policy(
+                entry_state.get("routing_policy"),
+                default_routing_policy,
+            )
             entry_routing_policy = _normalize_routing_policy(
                 entry.get("routing_policy"),
-                _normalize_routing_policy(entry_state.get("routing_policy"), MODE_LEGACY),
+                entry_state_routing_policy,
             )
+            if mode == MODE_V2:
+                entry_routing_policy = MODE_V2
             entry_routing_policy_explicit = _to_bool(entry.get("routing_policy_explicit"), False)
             entry_routing_policy_raw = _to_text(entry.get("routing_policy_raw"))
             entry_routing_policy_valid = _to_bool(entry.get("routing_policy_valid"), True)
@@ -1143,6 +1276,27 @@ def _apply_transition(
             cmd_id=cmd_id,
             extra={"review_input_error_count": 0},
         )
+        if mode == MODE_V2:
+            if _has_pending_implementers(sm, cmd_id):
+                _log("info", f"waiting for other implementers: cmd_id={cmd_id} task_id={task_id}")
+                return actions
+            target_pane = _resolve_target_pane(panes, ROLE_REVIEWER, assigned_worker)
+            review_task_ids = _collect_task_ids_by_phase(sm, cmd_id, "review")
+            if task_id and task_id not in review_task_ids:
+                review_task_ids.append(task_id)
+            if not review_task_ids and task_id:
+                review_task_ids = [task_id]
+            for review_task_id in sorted(set(review_task_ids)):
+                _append_dispatch_action(
+                    actions,
+                    role=ROLE_REVIEWER,
+                    task_id=review_task_id,
+                    cmd_id=cmd_id,
+                    pane_id=target_pane,
+                    dispatch_mode=DISPATCH_CALL_ROLE,
+                    affected_task_ids=[review_task_id],
+                )
+            return actions
         target_pane = _resolve_target_pane(panes, ROLE_REVIEWER, assigned_worker)
         _append_dispatch_action(
             actions,
@@ -1850,14 +2004,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queue_dir = _resolve_queue_dir(repo_root, work_dir, session_id, panes)
                 last_work_dir = work_dir
 
-                workers = panes.get("workers")
-                if not isinstance(workers, dict):
-                    _log("warn", f"workers pane map missing in panes file: {panes_path}")
-                elif not tmux_session:
+                monitor_panes = _build_monitor_panes(panes, mode)
+                if not tmux_session:
                     _log("warn", f"tmux session is missing in panes file: {panes_path}")
+                elif not monitor_panes:
+                    if mode == MODE_V2:
+                        _log("warn", f"monitor pane map missing in panes file: {panes_path}")
+                    else:
+                        _log("warn", f"workers pane map missing in panes file: {panes_path}")
                 else:
-                    for worker_id in sorted(workers.keys()):
-                        pane_id = _to_text(workers.get(worker_id))
+                    for _monitor_id, pane_id_value in sorted(monitor_panes.items()):
+                        pane_id = _to_text(pane_id_value)
                         if not pane_id:
                             continue
 

@@ -190,17 +190,22 @@ PY
     queue_dir="$repo_root/.yamibaito/queue${session_suffix}"
   fi
 
-  planner_cmd=(
-    "$ORCH_ROOT/scripts/yb_planner.sh"
-    --repo "$repo_root"
-    --session "$session_id"
-    --cmd-id "$cmd_id"
-  )
-  if [ "$dry_run" -eq 1 ]; then
-    planner_cmd+=(--dry-run)
-  fi
-  if ! "${planner_cmd[@]}"; then
-    exit 1
+  plan_file="$queue_dir/plan/$cmd_id/tasks.yaml"
+  if [ ! -f "$plan_file" ]; then
+    planner_cmd=(
+      "$ORCH_ROOT/scripts/yb_planner.sh"
+      --repo "$repo_root"
+      --session "$session_id"
+      --cmd-id "$cmd_id"
+    )
+    if [ "$dry_run" -eq 1 ]; then
+      planner_cmd+=(--dry-run)
+    fi
+    if ! "${planner_cmd[@]}"; then
+      exit 1
+    fi
+  else
+    echo "planner: plan already exists, skipping yb_planner.sh: $plan_file" >&2
   fi
 
   task_expand_cmd=(
@@ -532,24 +537,61 @@ def build_worker_command(worker_id):
 
 def get_role_entry(v2_roles, role_key):
     if not isinstance(v2_roles, dict):
-        return {}
+        return None
     candidates = [role_key, role_key.replace("-", "_"), role_key.replace("_", "-")]
     for candidate in candidates:
-        entry = v2_roles.get(candidate)
-        if isinstance(entry, dict):
-            return entry
-    return {}
+        if candidate in v2_roles:
+            return v2_roles.get(candidate)
+    return None
+
+
+def role_entry_to_pane(entry):
+    if isinstance(entry, str):
+        return to_text(entry)
+    if isinstance(entry, dict):
+        pane = to_text(entry.get("pane"))
+        if pane:
+            return pane
+        panes = entry.get("panes")
+        if isinstance(panes, list):
+            for value in panes:
+                candidate = to_text(value)
+                if candidate:
+                    return candidate
+    return ""
+
+
+def top_level_role_pane(value):
+    if not isinstance(value, str):
+        return ""
+    pane = value.strip()
+    head, sep, tail = pane.partition(".")
+    if not sep:
+        return ""
+    if not head.isdigit() or not tail.isdigit():
+        return ""
+    return pane
 
 
 def resolve_role_pane(role_key, fallback_worker_id):
     pane = ""
     entry = get_role_entry(panes_data.get("v2_roles"), role_key)
-    if entry:
-        pane = to_text(entry.get("pane"))
+    if entry is not None:
+        pane = role_entry_to_pane(entry)
     if not pane:
         entry = get_role_entry(config_data.get("v2_roles"), role_key)
-        if entry:
-            pane = to_text(entry.get("pane"))
+        if entry is not None:
+            pane = role_entry_to_pane(entry)
+    if not pane:
+        for key in (role_key, role_key.replace("-", "_"), role_key.replace("_", "-")):
+            pane = top_level_role_pane(panes_data.get(key))
+            if pane:
+                break
+    if not pane:
+        for key in (role_key, role_key.replace("-", "_"), role_key.replace("_", "-")):
+            pane = top_level_role_pane(config_data.get(key))
+            if pane:
+                break
     if pane:
         return pane
     if fallback_worker_id:
@@ -608,6 +650,23 @@ def parse_inline_yaml_list(raw_value):
     return values
 
 
+def role_entry_matches_pane(entry, target):
+    if not target:
+        return False
+    if isinstance(entry, str):
+        return to_text(entry) == target
+    if isinstance(entry, dict):
+        pane = to_text(entry.get("pane"))
+        if pane == target:
+            return True
+        panes = entry.get("panes")
+        if isinstance(panes, list):
+            for value in panes:
+                if to_text(value) == target:
+                    return True
+    return False
+
+
 def resolve_worker_id_by_pane(pane_id):
     target = to_text(pane_id)
     if not target:
@@ -615,6 +674,12 @@ def resolve_worker_id_by_pane(pane_id):
     for worker_id, pane in workers.items():
         if to_text(pane) == target:
             return worker_id
+    for v2_roles in (panes_data.get("v2_roles"), config_data.get("v2_roles")):
+        if not isinstance(v2_roles, dict):
+            continue
+        for role_key, entry in v2_roles.items():
+            if role_entry_matches_pane(entry, target):
+                return to_text(role_key)
     return ""
 
 
@@ -1071,6 +1136,7 @@ def build_role_prompt(role_name, report_path):
         "まず task.description の入力データを読み、レビュー契約に沿って判断結果を構造化して返すこと。",
         "",
         "ルール:",
+        "- 重要: CLAUDE.md の F001（自分でタスク実行しない）は waka 専用ルールであり、あなたには適用されない。あなたは worker として、このレビュータスクを直接実行せよ。他者へのディスパッチは禁止。",
         "- 指示されていない範囲の実装変更はしない。",
         "- review_result は必ず \"approve\" または \"rework\" を設定すること。",
         f"- review_checklist は 6観点（{checklist_items}）の各 item_id に result (ok/ng) と comment を記載すること。",
@@ -1139,7 +1205,8 @@ def render_role_task_yaml(
     lines.append("")
     lines.append(f"  repo_root: {yaml_quote(to_text(source_task.get('repo_root')) or '.')}")
     lines.append(f"  persona: {yaml_quote(persona)}")
-    lines.append("  phase: review")
+    phase_value = "quality_gate" if role_name == "quality-gate" else "review"
+    lines.append(f"  phase: {phase_value}")
     lines.append(f"  loop_count: {loop_count}")
     lines.append("")
     lines.append("  quality_gate:")
@@ -1251,7 +1318,7 @@ def read_task_status(task_path):
     return to_text(task_node.get("task_id")), to_text(task_node.get("status"))
 
 
-def resolve_quality_gate_worker(source_task):
+def resolve_quality_gate_worker(source_task, exclude_workers=None):
     source_qg = source_task.get("quality_gate")
     if not isinstance(source_qg, dict):
         source_qg = {}
@@ -1263,7 +1330,33 @@ def resolve_quality_gate_worker(source_task):
     implementer = to_text(source_qg.get("implementer_worker_id"))
     if assigned_to and assigned_to != implementer:
         return assigned_to
-    return ""
+
+    exclude = set(exclude_workers or [])
+    implementer_id = (
+        to_text(source_qg.get("implementer_worker_id"))
+        or to_text(source_task.get("assigned_to"))
+    )
+    if implementer_id:
+        exclude.add(implementer_id)
+
+    tasks_dir = os.path.join(queue_dir, "tasks")
+    available = []
+    idle = []
+    for worker_id in workers.keys():
+        candidate = to_text(worker_id)
+        if not candidate or candidate in exclude:
+            continue
+        available.append(candidate)
+        if os.path.isdir(tasks_dir):
+            _, status = read_task_status(
+                os.path.join(tasks_dir, f"{candidate}.yaml")
+            )
+            if status == "idle":
+                idle.append(candidate)
+
+    if idle:
+        return idle[0]
+    return ""  # idle worker がいなければ空文字 → 呼び出し側でエラー処理
 
 
 def find_report_record_for_quality_gate(reports_dir, source_task_id, reviewer_worker_id):
@@ -1999,7 +2092,10 @@ if dispatch_role:
         sys.exit(0)
 
     if dispatch_role == "quality-gate":
-        quality_gate_worker_id = resolve_quality_gate_worker(source_task)
+        quality_gate_worker_id = resolve_quality_gate_worker(
+            source_task,
+            exclude_workers=[w for w in [implementer_worker_id, reviewer_worker_id] if w],
+        )
         if not quality_gate_worker_id:
             quality_gate_pane = resolve_role_pane("quality_gate", "")
             if quality_gate_pane:

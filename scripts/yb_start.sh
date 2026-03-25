@@ -70,6 +70,13 @@ case "$orch_mode" in
   legacy|hybrid|v2) ;;
   *) orch_mode="legacy" ;;
 esac
+
+# v2 mode: cap worker count at 3 (2-3-3 layout has 3 implementer panes)
+if [ "$orch_mode" = "v2" ] && [ "$worker_count" -gt 3 ]; then
+  echo "WARN: v2 mode limits implementers to 3 (configured: $worker_count)" >&2
+  worker_count=3
+fi
+
 orch_poll_interval_sec="${orch_poll_interval_sec:-5}"
 if ! [[ "$orch_poll_interval_sec" =~ ^[0-9]+$ ]]; then
   orch_poll_interval_sec=5
@@ -191,6 +198,11 @@ fi
 
 oyabun_prompt="$(resolve_prompt_path "$repo_root" "oyabun.md")" || { echo "ERROR: oyabun.md not found in $repo_root/.yamibaito/prompts/" >&2; exit 1; }
 waka_prompt="$(resolve_prompt_path "$repo_root" "waka.md")" || { echo "ERROR: waka.md not found in $repo_root/.yamibaito/prompts/" >&2; exit 1; }
+planner_prompt="$repo_root/.yamibaito/prompts/v2/planner.md"
+if [ "$orch_mode" = "v2" ] && [ ! -f "$planner_prompt" ]; then
+  echo "ERROR: planner prompt not found for mode=v2: $planner_prompt" >&2
+  exit 1
+fi
 
 if tmux has-session -t "$session_name" 2>/dev/null; then
   echo "tmux session already exists: $session_name" >&2
@@ -198,47 +210,101 @@ if tmux has-session -t "$session_name" 2>/dev/null; then
   exit 1
 fi
 
-tmux new-session -d -s "$session_name" -n main
+# === tmux セッションサイズの検出 ===
+# 優先順: stty > COLUMNS/LINES > tput > ハードコードフォールバック
+# tput は非対話シェルで 80x24 を返すため信頼しない
+_stty_size="$(stty size 2>/dev/null || true)"
+if [[ "$_stty_size" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+  tmux_lines="${BASH_REMATCH[1]}"
+  tmux_cols="${BASH_REMATCH[2]}"
+elif [ -n "${COLUMNS:-}" ] && [ -n "${LINES:-}" ]; then
+  tmux_cols="$COLUMNS"
+  tmux_lines="$LINES"
+else
+  tmux_cols="$(tput cols 2>/dev/null || true)"
+  tmux_lines="$(tput lines 2>/dev/null || true)"
+fi
+# 数値チェック + 最小閾値（v2 2-3-3 レイアウトには最低 120x40 必要）
+if ! [[ "$tmux_cols" =~ ^[0-9]+$ ]] || [ "$tmux_cols" -lt 120 ]; then
+  tmux_cols=200
+fi
+if ! [[ "$tmux_lines" =~ ^[0-9]+$ ]] || [ "$tmux_lines" -lt 40 ]; then
+  tmux_lines=50
+fi
 
-# Layout:
-# - left 50%: top 60% oyabun, bottom 40% waka
-# - right 50%: workers stacked
-tmux split-window -h -p 50 -t "$session_name":0
+tmux new-session -d -s "$session_name" -n main -x "$tmux_cols" -y "$tmux_lines"
 
-# Build right column workers by repeatedly splitting.
-for i in $(seq 2 "$worker_count"); do
-  tmux split-window -v -t "$session_name":0.1
-done
+if [ "$orch_mode" = "v2" ]; then
+  # Layout(v2):
+  # - left: oyabun(60%) + planner(40%)
+  # - middle: implementer x3 (equal)
+  # - right: architect/reviewer/quality-gate (equal)
+  tmux split-window -h -t "$session_name":0.0
+  tmux split-window -h -t "$session_name":0.0
+  tmux select-layout -t "$session_name":0 even-horizontal
 
-# Split left column for oyabun (top) and waka (bottom).
-tmux split-window -v -p 40 -t "$session_name":0.0
+  base_columns=()
+  while IFS=' ' read -r pid left; do
+    base_columns+=("${pid}:${left}")
+  done < <(tmux list-panes -t "$session_name":0 -F '#{pane_id} #{pane_left}' | sort -k2,2n)
 
-# 右側の若衆ペインを等分割にリサイズ
-# 右カラムの総高さを取得し、worker_count で割って各ペインに適用
-if [ "$worker_count" -gt 1 ]; then
-  # 右側ペインの情報を収集
-  right_pane_indices=()
-  total_height=0
-  while IFS=: read -r idx left height; do
-    if [ "$left" -gt 0 ]; then
-      right_pane_indices+=("$idx")
-      total_height=$((total_height + height))
+  if [ "${#base_columns[@]}" -lt 3 ]; then
+    echo "ERROR: failed to build 3-column layout for mode=v2" >&2
+    exit 1
+  fi
+
+  left_column_pid="${base_columns[0]%%:*}"
+  middle_column_pid="${base_columns[1]%%:*}"
+  right_column_pid="${base_columns[2]%%:*}"
+
+  tmux split-window -v -p 40 -t "$left_column_pid"
+
+  middle_bottom_pid=$(tmux split-window -v -p 67 -P -F "#{pane_id}" -t "$middle_column_pid")
+  tmux split-window -v -p 50 -t "$middle_bottom_pid"
+
+  right_bottom_pid=$(tmux split-window -v -p 67 -P -F "#{pane_id}" -t "$right_column_pid")
+  tmux split-window -v -p 50 -t "$right_bottom_pid"
+else
+  # Layout(legacy/hybrid):
+  # - left 50%: top 60% oyabun, bottom 40% waka
+  # - right 50%: workers stacked
+  tmux split-window -h -p 50 -t "$session_name":0
+
+  # Build right column workers by repeatedly splitting.
+  for i in $(seq 2 "$worker_count"); do
+    tmux split-window -v -t "$session_name":0.1
+  done
+
+  # Split left column for oyabun (top) and waka (bottom).
+  tmux split-window -v -p 40 -t "$session_name":0.0
+
+  # 右側の若衆ペインを等分割にリサイズ
+  # 右カラムの総高さを取得し、worker_count で割って各ペインに適用
+  if [ "$worker_count" -gt 1 ]; then
+    # 右側ペインの情報を収集
+    right_pane_indices=()
+    total_height=0
+    while IFS=: read -r idx left height; do
+      if [ "$left" -gt 0 ]; then
+        right_pane_indices+=("$idx")
+        total_height=$((total_height + height))
+      fi
+    done < <(tmux list-panes -t "$session_name":0 -F '#{pane_index}:#{pane_left}:#{pane_height}')
+
+    if [ ${#right_pane_indices[@]} -gt 0 ]; then
+      target_height=$((total_height / ${#right_pane_indices[@]}))
+      # 最後のペイン以外をリサイズ（最後は残りを自動で埋める）
+      count=${#right_pane_indices[@]}
+      for ((j=0; j<count-1; j++)); do
+        tmux resize-pane -t "$session_name":0."${right_pane_indices[$j]}" -y "$target_height" 2>/dev/null || true
+      done
     fi
-  done < <(tmux list-panes -t "$session_name":0 -F '#{pane_index}:#{pane_left}:#{pane_height}')
-  
-  if [ ${#right_pane_indices[@]} -gt 0 ]; then
-    target_height=$((total_height / ${#right_pane_indices[@]}))
-    # 最後のペイン以外をリサイズ（最後は残りを自動で埋める）
-    count=${#right_pane_indices[@]}
-    for ((j=0; j<count-1; j++)); do
-      tmux resize-pane -t "$session_name":0."${right_pane_indices[$j]}" -y "$target_height" 2>/dev/null || true
-    done
   fi
 fi
 
 pane_map="$repo_root/.yamibaito/panes${session_suffix}.json"
 
-SESSION_NAME="$session_name" REPO_ROOT="$repo_root" WORKER_COUNT="$worker_count" PANE_MAP="$pane_map" WORKTREE_ROOT="$worktree_root" WORK_DIR="$work_dir" WORKTREE_BRANCH="$worktree_branch" QUEUE_DIR="$queue_dir" ORCH_ROOT="$ORCH_ROOT" python3 - <<'PY'
+SESSION_NAME="$session_name" REPO_ROOT="$repo_root" WORKER_COUNT="$worker_count" PANE_MAP="$pane_map" WORKTREE_ROOT="$worktree_root" WORK_DIR="$work_dir" WORKTREE_BRANCH="$worktree_branch" QUEUE_DIR="$queue_dir" ORCH_ROOT="$ORCH_ROOT" ORCH_MODE="$orch_mode" python3 - <<'PY'
 import os
 import sys
 import subprocess
@@ -260,6 +326,7 @@ worktree_branch = os.environ.get("WORKTREE_BRANCH", "")
 queue_dir_val = os.environ.get("QUEUE_DIR", "")
 worker_count = int(os.environ["WORKER_COUNT"])
 pane_map = os.environ["PANE_MAP"]
+orch_mode = os.environ.get("ORCH_MODE", "legacy")
 worker_names = [
     "銀次",
     "龍",
@@ -288,55 +355,145 @@ for line in raw.strip().splitlines():
         "width": int(width),
     })
 
-left_panes = [p for p in panes if p["left"] == 0]
-right_panes = [p for p in panes if p["left"] != 0]
+if orch_mode == "v2":
+    sorted_panes = sorted(panes, key=lambda p: (p["left"], p["top"]))
+    groups = []
+    for pane in sorted_panes:
+        if not groups:
+            groups.append([pane])
+            continue
+        if abs(pane["left"] - groups[-1][0]["left"]) <= 2:
+            groups[-1].append(pane)
+        else:
+            groups.append([pane])
 
-left_panes.sort(key=lambda p: p["top"])
-right_panes.sort(key=lambda p: p["top"])
+    if len(groups) != 3:
+        print("error: failed to detect 3-column layout for mode=v2", file=sys.stderr)
+        sys.exit(1)
 
-oyabun = left_panes[0]["index"] if left_panes else 0
-waka = left_panes[1]["index"] if len(left_panes) > 1 else 0
+    left_column = sorted(groups[0], key=lambda p: p["top"])
+    middle_column = sorted(groups[1], key=lambda p: p["top"])
+    right_column = sorted(groups[2], key=lambda p: p["top"])
 
-workers = {}
-worker_name_map = {}  # worker_001 -> "銀次" のマッピング
-for i in range(worker_count):
-    if i < len(right_panes):
+    oyabun = left_column[0]["index"] if left_column else 0
+    planner = left_column[1]["index"] if len(left_column) > 1 else oyabun
+
+    implementers = {}
+    implementer_keys = ("impl_001", "impl_002", "impl_003")
+    for i, key in enumerate(implementer_keys):
+        if i < len(middle_column):
+            pane_idx = middle_column[i]["index"]
+        elif middle_column:
+            pane_idx = middle_column[-1]["index"]
+        else:
+            pane_idx = oyabun
+        implementers[key] = f"0.{pane_idx}"
+
+    workers = {}
+    worker_name_map = {}
+    for i, key in enumerate(implementer_keys):
         wid = f"worker_{i+1:03d}"
-        workers[wid] = f"0.{right_panes[i]['index']}"
+        workers[wid] = implementers[key]
         if i < len(worker_names):
             worker_name_map[wid] = worker_names[i]
 
-mapping = {
-    "schema_version": 2,
-    "session": session,
-    "repo_root": repo_root,
-    "worktree": {
-        "enabled": bool(worktree_root or worktree_branch),
-        "root": worktree_root,
-        "branch": worktree_branch,
-    },
-    "work_dir": work_dir_val,
-    "queue_dir": queue_dir_val,
-    "oyabun": f"0.{oyabun}",
-    "waka": f"0.{waka}",
-    "workers": workers,
-    "worker_names": worker_name_map,
-}
+    architect = right_column[0]["index"] if right_column else oyabun
+    reviewer = right_column[1]["index"] if len(right_column) > 1 else architect
+    quality_gate = right_column[2]["index"] if len(right_column) > 2 else reviewer
+    implementer_panes = [implementers[key] for key in implementer_keys if key in implementers]
 
-dump_panes_v2(pane_map, mapping)
+    mapping = {
+        "schema_version": 2,
+        "session": session,
+        "repo_root": repo_root,
+        "worktree": {
+            "enabled": bool(worktree_root or worktree_branch),
+            "root": worktree_root,
+            "branch": worktree_branch,
+        },
+        "work_dir": work_dir_val,
+        "queue_dir": queue_dir_val,
+        "oyabun": f"0.{oyabun}",
+        "planner": f"0.{planner}",
+        "architect": f"0.{architect}",
+        "implementers": implementers,
+        "workers": workers,
+        "worker_names": worker_name_map,
+        "reviewer": f"0.{reviewer}",
+        "quality_gate": f"0.{quality_gate}",
+        "v2_roles": {
+            "planner": f"0.{planner}",
+            "architect": f"0.{architect}",
+            "implementer": {
+                "panes": implementer_panes,
+            },
+            "reviewer": f"0.{reviewer}",
+            "quality_gate": f"0.{quality_gate}",
+        },
+    }
 
-subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{oyabun}", "-T", "oyabun"], check=False)
-subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{waka}", "-T", "waka"], check=False)
-subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{oyabun}", "-P", "bg=#2f1b1b"], check=False)
-subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{waka}", "-P", "bg=#1b2f2a"], check=False)
+    dump_panes_v2(pane_map, mapping)
 
-for name, pane in workers.items():
-    try:
-        idx = int(name.split("_")[1]) - 1
-    except (IndexError, ValueError):
-        idx = -1
-    label = worker_names[idx] if 0 <= idx < len(worker_names) else name
-    subprocess.run(["tmux", "select-pane", "-t", f"{session}:{pane}", "-T", label], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{oyabun}", "-T", "oyabun"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{planner}", "-T", "planner"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{architect}", "-T", "architect"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{reviewer}", "-T", "reviewer"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{quality_gate}", "-T", "quality-gate"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{oyabun}", "-P", "bg=#2f1b1b"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{planner}", "-P", "bg=#1b2f2a"], check=False)
+
+    for name, pane in implementers.items():
+        subprocess.run(["tmux", "select-pane", "-t", f"{session}:{pane}", "-T", name], check=False)
+else:
+    left_panes = [p for p in panes if p["left"] == 0]
+    right_panes = [p for p in panes if p["left"] != 0]
+
+    left_panes.sort(key=lambda p: p["top"])
+    right_panes.sort(key=lambda p: p["top"])
+
+    oyabun = left_panes[0]["index"] if left_panes else 0
+    waka = left_panes[1]["index"] if len(left_panes) > 1 else 0
+
+    workers = {}
+    worker_name_map = {}  # worker_001 -> "銀次" のマッピング
+    for i in range(worker_count):
+        if i < len(right_panes):
+            wid = f"worker_{i+1:03d}"
+            workers[wid] = f"0.{right_panes[i]['index']}"
+            if i < len(worker_names):
+                worker_name_map[wid] = worker_names[i]
+
+    mapping = {
+        "schema_version": 2,
+        "session": session,
+        "repo_root": repo_root,
+        "worktree": {
+            "enabled": bool(worktree_root or worktree_branch),
+            "root": worktree_root,
+            "branch": worktree_branch,
+        },
+        "work_dir": work_dir_val,
+        "queue_dir": queue_dir_val,
+        "oyabun": f"0.{oyabun}",
+        "waka": f"0.{waka}",
+        "workers": workers,
+        "worker_names": worker_name_map,
+    }
+
+    dump_panes_v2(pane_map, mapping)
+
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{oyabun}", "-T", "oyabun"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{waka}", "-T", "waka"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{oyabun}", "-P", "bg=#2f1b1b"], check=False)
+    subprocess.run(["tmux", "select-pane", "-t", f"{session}:0.{waka}", "-P", "bg=#1b2f2a"], check=False)
+
+    for name, pane in workers.items():
+        try:
+            idx = int(name.split("_")[1]) - 1
+        except (IndexError, ValueError):
+            idx = -1
+        label = worker_names[idx] if 0 <= idx < len(worker_names) else name
+        subprocess.run(["tmux", "select-pane", "-t", f"{session}:{pane}", "-T", label], check=False)
 PY
 
 # panes.json を worktree にも symlink（若衆が参照できるように）
@@ -365,18 +522,69 @@ for pane in $(tmux list-panes -t "$session_name":0 -F "#{pane_index}"); do
 done
 
 if [ "$orch_mode" = "hybrid" ] || [ "$orch_mode" = "v2" ]; then
-  orch_split_target=$(PANE_MAP="$pane_map" python3 - <<'PY'
+  orch_split_target=$(ORCH_MODE="$orch_mode" PANE_MAP="$pane_map" python3 - <<'PY'
 import json
 import os
+import sys
 
 path = os.environ["PANE_MAP"]
+mode = os.environ.get("ORCH_MODE", "legacy")
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
-workers = data.get("workers") or {}
-print(workers.get("worker_001") or data.get("waka") or data.get("oyabun") or "0.0")
+
+
+def _emit(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    resolved = value.strip()
+    if not resolved:
+        return False
+    print(resolved)
+    return True
+
+
+if mode == "v2":
+    implementers = data.get("implementers")
+    if isinstance(implementers, dict):
+        if _emit(implementers.get("impl_001")):
+            sys.exit(0)
+        for key in ("impl_002", "impl_003"):
+            if _emit(implementers.get(key)):
+                sys.exit(0)
+        for value in implementers.values():
+            if _emit(value):
+                sys.exit(0)
+
+    for key in ("planner", "architect", "reviewer", "quality_gate"):
+        if _emit(data.get(key)):
+            sys.exit(0)
+
+    print("")
+    sys.exit(0)
+
+workers = data.get("workers")
+if isinstance(workers, dict) and _emit(workers.get("worker_001")):
+    sys.exit(0)
+if _emit(data.get("waka")):
+    sys.exit(0)
+if _emit(data.get("oyabun")):
+    sys.exit(0)
+print("0.0")
 PY
 )
+  if [ "$orch_mode" = "v2" ] && [ -z "$orch_split_target" ]; then
+    echo "ERROR: failed to resolve orchestrator split target for mode=v2" >&2
+    exit 1
+  fi
+  if [ -z "$orch_split_target" ]; then
+    orch_split_target="0.0"
+  fi
+
   orchestrator_pane=$(tmux split-window -v -P -F "#{window_index}.#{pane_index}" -t "$session_name:$orch_split_target" -c "$work_dir")
+  if [ "$orch_mode" = "v2" ]; then
+    # Keep v2 main layout at 2-3-3 by moving orchestrator pane into a dedicated window.
+    orchestrator_pane=$(tmux break-pane -d -P -F "#{window_index}.#{pane_index}" -s "$session_name:$orchestrator_pane" -n orchestrator)
+  fi
   tmux select-pane -t "$session_name:$orchestrator_pane" -T "orchestrator" 2>/dev/null || true
 
   python3 -c '
@@ -432,32 +640,43 @@ with open(path, "r", encoding="utf-8") as f:
     print(json.load(f)["oyabun"])
 PY
 )
-waka_pane=$(REPO_ROOT="$repo_root" PANE_MAP="$pane_map" python3 - <<'PY'
+if [ "$orch_mode" = "v2" ]; then
+  secondary_role="planner"
+  secondary_prompt="$planner_prompt"
+  secondary_pane_key="planner"
+else
+  secondary_role="waka"
+  secondary_prompt="$waka_prompt"
+  secondary_pane_key="waka"
+fi
+
+secondary_pane=$(SECONDARY_PANE_KEY="$secondary_pane_key" PANE_MAP="$pane_map" python3 - <<'PY'
 import json
 import os
 path = os.environ["PANE_MAP"]
+key = os.environ["SECONDARY_PANE_KEY"]
 with open(path, "r", encoding="utf-8") as f:
-    print(json.load(f)["waka"])
+    print(json.load(f)[key])
 PY
 )
 
 _oyabun_cmd=$(agent_get_command "$config_file" "oyabun")
-_waka_cmd=$(agent_get_command "$config_file" "waka")
+_secondary_cmd=$(agent_get_command "$config_file" "$secondary_role")
 tmux send-keys -t "$session_name:$oyabun_pane" "$_oyabun_cmd" C-m
 sleep 2
-tmux send-keys -t "$session_name:$waka_pane" "$_waka_cmd" C-m
+tmux send-keys -t "$session_name:$secondary_pane" "$_secondary_cmd" C-m
 
 sleep 5
 _oyabun_mode=$(agent_get_mode "$config_file" "oyabun")
-_waka_mode=$(agent_get_mode "$config_file" "waka")
+_secondary_mode=$(agent_get_mode "$config_file" "$secondary_role")
 if [ "$_oyabun_mode" = "interactive" ]; then
   _oyabun_msg=$(agent_get_initial_message "$config_file" "oyabun" "$oyabun_prompt" "oyabun")
   tmux send-keys -t "$session_name:$oyabun_pane" "$_oyabun_msg" C-m
 fi
 sleep 2
-if [ "$_waka_mode" = "interactive" ]; then
-  _waka_msg=$(agent_get_initial_message "$config_file" "waka" "$waka_prompt" "waka")
-  tmux send-keys -t "$session_name:$waka_pane" "$_waka_msg" C-m
+if [ "$_secondary_mode" = "interactive" ]; then
+  _secondary_msg=$(agent_get_initial_message "$config_file" "$secondary_role" "$secondary_prompt" "$secondary_role")
+  tmux send-keys -t "$session_name:$secondary_pane" "$_secondary_msg" C-m
 fi
 
 echo "yb start: tmux session created: $session_name"

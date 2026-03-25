@@ -74,16 +74,24 @@ def _extract_json_object_from_text(text: str) -> Optional[dict]:
         return None
 
     ranges = _collect_json_object_ranges(text)
-    if not ranges:
-        return None
+    if ranges:
+        for start_idx, end_idx in reversed(ranges):
+            candidate = text[start_idx : end_idx + 1]
+            try:
+                parsed = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
 
-    for start_idx, end_idx in reversed(ranges):
-        candidate = text[start_idx : end_idx + 1]
+            if isinstance(parsed, dict):
+                return parsed
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
         try:
-            parsed = json.loads(candidate)
+            parsed = json.loads(stripped)
         except json.JSONDecodeError:
             continue
-
         if isinstance(parsed, dict):
             return parsed
 

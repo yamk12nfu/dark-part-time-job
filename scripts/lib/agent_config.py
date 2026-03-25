@@ -46,10 +46,18 @@ LEGACY_DEFAULTS = {
     "review": "codex",
 }
 
+V2_ROLE_DEFAULTS = {
+    "planner": "claude",
+    "architect": "claude",
+    "implementer": "claude",
+    "reviewer": "claude",
+    "quality_gate": "claude",
+}
+
 DEFAULT_INITIAL_MESSAGE = 'Please read file: "{prompt_path}" and follow it. You are the {role}.'
 
-_INTERACTIVE_ROLES = {"oyabun", "waka", "plan"}
-_BATCH_STDIN_ROLES = {"worker", "plan_review", "review"}
+_INTERACTIVE_ROLES = {"oyabun", "waka", "plan", "planner", "architect"}
+_BATCH_STDIN_ROLES = {"worker", "plan_review", "review", "implementer", "reviewer", "quality_gate"}
 _WORKER_DEFAULTS = {
     "sandbox": "workspace-write",
     "approval": "on-request",
@@ -189,6 +197,8 @@ def _default_mode_for_role(role: str) -> str:
 
 
 def _default_cli_for_role(role: str) -> str:
+    if role in V2_ROLE_DEFAULTS:
+        return V2_ROLE_DEFAULTS[role]
     if role in LEGACY_DEFAULTS:
         return LEGACY_DEFAULTS[role]
     if role in _BATCH_STDIN_ROLES:
@@ -414,6 +424,7 @@ def get_cli_binary(agent_cfg: dict) -> str:
 __all__ = [
     "CLI_PRESETS",
     "LEGACY_DEFAULTS",
+    "V2_ROLE_DEFAULTS",
     "DEFAULT_INITIAL_MESSAGE",
     "_should_inject_model",
     "load_agent_config",

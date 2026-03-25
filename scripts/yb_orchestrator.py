@@ -633,9 +633,11 @@ def _collect_tasks_for_cmd(queue_dir: str, cmd_id: str) -> List[Dict[str, Any]]:
 def _derive_cmd_id(task_id: str) -> str:
     marker = "_task_"
     idx = task_id.find(marker)
-    if idx <= 0:
-        return ""
-    return task_id[:idx]
+    if idx > 0:
+        return task_id[:idx]
+    if re.match(r"^cmd_\d+$", task_id):
+        return task_id
+    return ""
 
 
 def _safe_log_signal(logger: EventLogger, task_id: str, role: str, sig_hash: str, accepted: bool) -> None:
@@ -686,20 +688,90 @@ def _safe_log_escalation(logger: EventLogger, task_id: str, reason: str, target:
         _log("warn", f"event_logger.log_escalation failed: {exc}")
 
 
-def _worker_from_pane(panes: Dict[str, Any], pane_id: str) -> str:
+def _get_named_pane(panes: Dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = panes.get(key)
+        if not isinstance(value, str):
+            continue
+        pane_id = _to_text(value)
+        if pane_id:
+            return pane_id
+    return ""
+
+
+def _build_monitor_panes(panes: Dict[str, Any], mode: str) -> Dict[str, str]:
+    monitor_panes: Dict[str, str] = {}
+    seen_panes: set[str] = set()
+
+    def _add(identifier: str, pane_value: Any) -> None:
+        resolved_identifier = _to_text(identifier)
+        pane_id = _to_text(pane_value)
+        if not resolved_identifier or not pane_id or pane_id in seen_panes:
+            return
+        monitor_panes[resolved_identifier] = pane_id
+        seen_panes.add(pane_id)
+
     workers = panes.get("workers")
-    if not isinstance(workers, dict):
+    if isinstance(workers, dict):
+        for worker_id in sorted(workers.keys()):
+            _add(_to_text(worker_id), workers.get(worker_id))
+
+    if mode != MODE_V2:
+        return monitor_panes
+
+    _add(ROLE_PLANNER, _get_named_pane(panes, "planner"))
+    _add(ROLE_ARCHITECT, _get_named_pane(panes, "architect"))
+
+    implementers = panes.get("implementers")
+    if isinstance(implementers, dict):
+        for implementer_id in sorted(implementers.keys()):
+            _add(_to_text(implementer_id), implementers.get(implementer_id))
+
+    _add(ROLE_REVIEWER, _get_named_pane(panes, "reviewer"))
+    _add(ROLE_QUALITY_GATE, _get_named_pane(panes, "quality_gate", ROLE_QUALITY_GATE))
+    return monitor_panes
+
+
+def _worker_from_pane(panes: Dict[str, Any], pane_id: str) -> str:
+    target_pane = _to_text(pane_id)
+    if not target_pane:
         return ""
-    for worker_id, worker_pane in workers.items():
-        if _to_text(worker_pane) == pane_id:
-            return _to_text(worker_id)
+
+    workers = panes.get("workers")
+    if isinstance(workers, dict):
+        for worker_id, worker_pane in workers.items():
+            if _to_text(worker_pane) == target_pane:
+                return _to_text(worker_id)
+
+    implementers = panes.get("implementers")
+    if isinstance(implementers, dict):
+        for implementer_id, implementer_pane in implementers.items():
+            if _to_text(implementer_pane) == target_pane:
+                return _to_text(implementer_id)
+
+    v2_role_panes = {
+        ROLE_PLANNER: _get_named_pane(panes, "planner"),
+        ROLE_ARCHITECT: _get_named_pane(panes, "architect"),
+        ROLE_REVIEWER: _get_named_pane(panes, "reviewer"),
+        ROLE_QUALITY_GATE: _get_named_pane(panes, "quality_gate", ROLE_QUALITY_GATE),
+    }
+    for role_id, role_pane in v2_role_panes.items():
+        if role_pane == target_pane:
+            return role_id
     return ""
 
 
 def _resolve_target_pane(panes: Dict[str, Any], role: str, assigned_worker: str) -> str:
+    implementers = panes.get("implementers")
     workers = panes.get("workers")
-    if role == ROLE_IMPLEMENTER and isinstance(workers, dict) and assigned_worker:
-        return _to_text(workers.get(assigned_worker))
+    if role == ROLE_IMPLEMENTER and assigned_worker:
+        if isinstance(implementers, dict):
+            implementer_pane = _to_text(implementers.get(assigned_worker))
+            if implementer_pane:
+                return implementer_pane
+        if isinstance(workers, dict):
+            return _to_text(workers.get(assigned_worker))
+        return ""
 
     candidates = [role, role.replace("-", "_"), role.replace("_", "-")]
     for key in candidates:
@@ -707,6 +779,61 @@ def _resolve_target_pane(panes: Dict[str, Any], role: str, assigned_worker: str)
         if value:
             return value
     return ""
+
+
+def _get_all_task_states(sm: StateManager) -> Dict[str, Dict[str, Any]]:
+    get_all = getattr(sm, "get_all_task_states", None)
+    if callable(get_all):
+        try:
+            all_states = get_all()
+        except Exception as exc:
+            _log("warn", f"failed to read all task states via get_all_task_states: {exc}")
+            all_states = {}
+        if isinstance(all_states, dict):
+            return {k: v for k, v in all_states.items() if isinstance(v, dict)}
+
+    state = getattr(sm, "state", None)
+    if not isinstance(state, dict):
+        return {}
+    raw_task_states = state.get("taskState")
+    if not isinstance(raw_task_states, dict):
+        return {}
+    return {k: v for k, v in raw_task_states.items() if isinstance(v, dict)}
+
+
+def _has_pending_implementers(sm: StateManager, cmd_id: str) -> bool:
+    resolved_cmd_id = _to_text(cmd_id)
+    if not resolved_cmd_id or resolved_cmd_id == "unknown_cmd":
+        return False
+
+    for task_id, task_state in _get_all_task_states(sm).items():
+        if _to_text(task_state.get("cmd_id")) != resolved_cmd_id:
+            continue
+        if _to_text(task_id) == resolved_cmd_id:
+            continue
+        phase = _to_text(task_state.get("phase")).lower()
+        if phase in ("implement", "design", "architect", "assigned"):
+            return True
+    return False
+
+
+def _collect_task_ids_by_phase(sm: StateManager, cmd_id: str, phase: str) -> List[str]:
+    resolved_cmd_id = _to_text(cmd_id)
+    target_phase = _to_text(phase).lower()
+    if not resolved_cmd_id or resolved_cmd_id == "unknown_cmd" or not target_phase:
+        return []
+
+    task_ids: List[str] = []
+    for task_id, task_state in _get_all_task_states(sm).items():
+        if _to_text(task_state.get("cmd_id")) != resolved_cmd_id:
+            continue
+        if _to_text(task_state.get("phase")).lower() != target_phase:
+            continue
+        task_text = _to_text(task_id)
+        if task_text:
+            task_ids.append(task_text)
+
+    return sorted(set(task_ids))
 
 
 def _phase_is_consistent(task_state: Optional[Dict[str, Any]], signal_dict: Dict[str, Any]) -> bool:
@@ -738,7 +865,7 @@ def _phase_is_consistent(task_state: Optional[Dict[str, Any]], signal_dict: Dict
 
 
 def _capture_pane_tail(tmux_session: str, pane_id: str) -> Optional[str]:
-    cmd = ["tmux", "capture-pane", "-t", f"{tmux_session}:{pane_id}", "-p", "-S", f"-{MAX_CAPTURE_LINES}"]
+    cmd = ["tmux", "capture-pane", "-t", f"{tmux_session}:{pane_id}", "-p", "-J", "-S", f"-{MAX_CAPTURE_LINES}"]
     for attempt in range(1, CAPTURE_PANE_RETRY_MAX + 1):
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -959,282 +1086,188 @@ def _apply_transition(
     task_id = _to_text(signal_dict.get("task_id"))
     if not task_id:
         return actions
-
-    current_state = sm.get_task_state(task_id) or {}
-    from_phase = _to_text(current_state.get("phase"))
-    loop_count = _to_int(current_state.get("loop_count"), 0)
-    assigned_worker = _to_text(current_state.get("assigned_worker"))
-    if not assigned_worker:
-        assigned_worker = _to_text(signal_dict.get("worker_id")) or _worker_from_pane(panes, pane_id)
-
-    cmd_id = _to_text(signal_dict.get("cmd_id")) or _to_text(current_state.get("cmd_id")) or _derive_cmd_id(task_id)
-    if not cmd_id:
-        cmd_id = "unknown_cmd"
-
-    if role == ROLE_PLANNER and mission == "completed" and status == STATUS_TASKS_READY:
-        task_entries = _collect_tasks_for_cmd(queue_dir, cmd_id)
-        if not task_entries and task_id:
-            _log(
-                "warn",
-                (
-                    "planner tasks_ready fallback created synthetic task entry with "
-                    f"legacy routing (fail-closed): cmd_id={cmd_id} task_id={task_id}"
-                ),
-            )
-            task_entries = [
-                {
-                    "task_id": task_id,
-                    "parent_cmd_id": cmd_id,
-                    "assigned_to": assigned_worker,
-                    "needs_architect": _to_bool(signal_dict.get("needs_architect"), False),
-                    "routing_policy": MODE_LEGACY,
-                    "routing_policy_explicit": False,
-                    "status": "assigned",
-                }
-            ]
-
-        dispatched_task_ids: List[str] = []
-        for entry in task_entries:
-            target_task_id = _to_text(entry.get("task_id"))
-            if not target_task_id:
-                continue
-            entry_state = sm.get_task_state(target_task_id) or {}
-            entry_routing_policy = _normalize_routing_policy(
-                entry.get("routing_policy"),
-                _normalize_routing_policy(entry_state.get("routing_policy"), MODE_LEGACY),
-            )
-            entry_routing_policy_explicit = _to_bool(entry.get("routing_policy_explicit"), False)
-            entry_routing_policy_raw = _to_text(entry.get("routing_policy_raw"))
-            entry_routing_policy_valid = _to_bool(entry.get("routing_policy_valid"), True)
-            if mode == MODE_HYBRID and entry_routing_policy != MODE_V2:
-                if not entry_routing_policy_explicit:
-                    _log(
-                        "warn",
-                        (
-                            "hybrid routing fallback kept legacy (skip) for "
-                            f"task_id={target_task_id}: routing_policy is missing"
-                        ),
-                    )
-                elif not entry_routing_policy_valid:
-                    invalid_policy = entry_routing_policy_raw or _to_text(entry.get("routing_policy"))
-                    _log(
-                        "warn",
-                        (
-                            "hybrid routing fallback kept legacy (skip) for "
-                            f"task_id={target_task_id}: invalid routing_policy='{invalid_policy}'"
-                        ),
-                    )
-                continue
-
-            target_worker = _to_text(entry.get("assigned_to")) or _to_text(entry_state.get("assigned_worker"))
-            entry_loop = _to_int(entry_state.get("loop_count"), 0)
-            entry_from_phase = _to_text(entry_state.get("phase"))
-            entry_cmd_id = _to_text(entry.get("parent_cmd_id")) or _to_text(entry_state.get("cmd_id")) or cmd_id
-            if not entry_cmd_id:
-                entry_cmd_id = "unknown_cmd"
-
-            needs_architect = _to_bool(entry.get("needs_architect"), False)
-            next_phase = "design" if needs_architect else "implement"
-            _transition_task(
-                sm,
-                logger,
-                task_id=target_task_id,
-                from_phase=entry_from_phase,
-                to_phase=next_phase,
-                loop_count=entry_loop,
-                assigned_worker=target_worker,
-                role=ROLE_PLANNER,
-                signal_dict=signal_dict,
-                cmd_id=entry_cmd_id,
-                extra={"review_input_error_count": 0, "routing_policy": entry_routing_policy},
-            )
-            dispatched_task_ids.append(target_task_id)
-        if dispatched_task_ids:
-            _append_dispatch_action(
-                actions,
-                role=ROLE_PLANNER,
-                task_id=task_id,
-                cmd_id=cmd_id,
-                pane_id="",
-                dispatch_mode=DISPATCH_CALL_PLANNER,
-                affected_task_ids=dispatched_task_ids,
-            )
+    if not sm.acquire_lock("transition"):
+        _log("warn", f"transition lock is already held; skipping task_id={task_id}")
         return actions
+    try:
 
-    if role == ROLE_PLANNER and mission == "error" and status == STATUS_PLANNING_BLOCKER:
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="blocked_planning",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_PLANNER,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-        )
-        reason = _to_text(signal_dict.get("reason")) or "planning_blocker"
-        _safe_log_escalation(logger, task_id, reason, "oyabun")
-        _append_notify_action(
-            actions,
-            message=f"[orchestrator] planner blocker for {task_id}: {reason}",
-        )
-        return actions
+        current_state = sm.get_task_state(task_id) or {}
+        from_phase = _to_text(current_state.get("phase"))
+        loop_count = _to_int(current_state.get("loop_count"), 0)
+        assigned_worker = _to_text(current_state.get("assigned_worker"))
+        if not assigned_worker:
+            assigned_worker = _to_text(signal_dict.get("worker_id")) or _worker_from_pane(panes, pane_id)
 
-    if role == ROLE_ARCHITECT and mission == "completed" and status == STATUS_DESIGN_READY:
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="implement",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_ARCHITECT,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-            extra={"review_input_error_count": 0},
-        )
-        target_pane = _resolve_target_pane(panes, ROLE_IMPLEMENTER, assigned_worker)
-        _append_dispatch_action(
-            actions,
-            role=ROLE_IMPLEMENTER,
-            task_id=task_id,
-            cmd_id=cmd_id,
-            pane_id=target_pane,
-            dispatch_mode=DISPATCH_CALL_ARCHITECT_DONE,
-            affected_task_ids=[task_id],
-        )
-        return actions
+        cmd_id = _to_text(signal_dict.get("cmd_id")) or _to_text(current_state.get("cmd_id")) or _derive_cmd_id(task_id)
+        if not cmd_id:
+            cmd_id = "unknown_cmd"
 
-    if role == ROLE_ARCHITECT and mission == "error" and status == STATUS_DESIGN_QUESTIONS:
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="blocked_design",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_ARCHITECT,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-        )
-        reason = _to_text(signal_dict.get("reason")) or "design_questions"
-        _safe_log_escalation(logger, task_id, reason, "oyabun")
-        _append_notify_action(
-            actions,
-            message=f"[orchestrator] architect question for {task_id}: {reason}",
-        )
-        return actions
+        if role == ROLE_PLANNER and mission == "completed" and status == STATUS_TASKS_READY:
+            default_routing_policy = MODE_V2 if mode == MODE_V2 else MODE_LEGACY
+            task_entries = _collect_tasks_for_cmd(queue_dir, cmd_id)
+            if not task_entries and task_id:
+                _log(
+                    "warn",
+                    (
+                        "planner tasks_ready fallback created synthetic task entry with "
+                        f"{default_routing_policy} routing (fail-closed): cmd_id={cmd_id} task_id={task_id}"
+                    ),
+                )
+                task_entries = [
+                    {
+                        "task_id": task_id,
+                        "parent_cmd_id": cmd_id,
+                        "assigned_to": assigned_worker,
+                        "needs_architect": _to_bool(signal_dict.get("needs_architect"), False),
+                        "routing_policy": default_routing_policy,
+                        "routing_policy_explicit": False,
+                        "status": "assigned",
+                    }
+                ]
 
-    if role == ROLE_IMPLEMENTER and mission == "completed" and status == STATUS_DONE:
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="review",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_IMPLEMENTER,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-            extra={"review_input_error_count": 0},
-        )
-        target_pane = _resolve_target_pane(panes, ROLE_REVIEWER, assigned_worker)
-        _append_dispatch_action(
-            actions,
-            role=ROLE_REVIEWER,
-            task_id=task_id,
-            cmd_id=cmd_id,
-            pane_id=target_pane,
-            dispatch_mode=DISPATCH_CALL_ROLE,
-            affected_task_ids=[task_id],
-        )
-        return actions
+            dispatched_task_ids: List[str] = []
+            for entry in task_entries:
+                target_task_id = _to_text(entry.get("task_id"))
+                if not target_task_id:
+                    continue
+                entry_state = sm.get_task_state(target_task_id) or {}
+                entry_state_routing_policy = _normalize_routing_policy(
+                    entry_state.get("routing_policy"),
+                    default_routing_policy,
+                )
+                entry_routing_policy = _normalize_routing_policy(
+                    entry.get("routing_policy"),
+                    entry_state_routing_policy,
+                )
+                if mode == MODE_V2:
+                    entry_routing_policy = MODE_V2
+                entry_routing_policy_explicit = _to_bool(entry.get("routing_policy_explicit"), False)
+                entry_routing_policy_raw = _to_text(entry.get("routing_policy_raw"))
+                entry_routing_policy_valid = _to_bool(entry.get("routing_policy_valid"), True)
+                if mode == MODE_HYBRID and entry_routing_policy != MODE_V2:
+                    if not entry_routing_policy_explicit:
+                        _log(
+                            "warn",
+                            (
+                                "hybrid routing fallback kept legacy (skip) for "
+                                f"task_id={target_task_id}: routing_policy is missing"
+                            ),
+                        )
+                    elif not entry_routing_policy_valid:
+                        invalid_policy = entry_routing_policy_raw or _to_text(entry.get("routing_policy"))
+                        _log(
+                            "warn",
+                            (
+                                "hybrid routing fallback kept legacy (skip) for "
+                                f"task_id={target_task_id}: invalid routing_policy='{invalid_policy}'"
+                            ),
+                        )
+                    continue
 
-    if role == ROLE_IMPLEMENTER and mission == "error" and status == STATUS_NEEDS_ARCHITECT:
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="design",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_IMPLEMENTER,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-        )
-        _persist_needs_architect_metadata(
-            queue_dir=queue_dir,
-            task_id=task_id,
-            assigned_worker=assigned_worker,
-            cmd_id=cmd_id,
-        )
-        target_pane = _resolve_target_pane(panes, ROLE_ARCHITECT, assigned_worker)
-        _append_dispatch_action(
-            actions,
-            role=ROLE_ARCHITECT,
-            task_id=task_id,
-            cmd_id=cmd_id,
-            pane_id=target_pane,
-            dispatch_mode=DISPATCH_CALL_PLANNER,
-            affected_task_ids=[task_id],
-        )
-        return actions
+                target_worker = _to_text(entry.get("assigned_to")) or _to_text(entry_state.get("assigned_worker"))
+                entry_loop = _to_int(entry_state.get("loop_count"), 0)
+                entry_from_phase = _to_text(entry_state.get("phase"))
+                entry_cmd_id = _to_text(entry.get("parent_cmd_id")) or _to_text(entry_state.get("cmd_id")) or cmd_id
+                if not entry_cmd_id:
+                    entry_cmd_id = "unknown_cmd"
 
-    if role == ROLE_REVIEWER and mission == "completed" and status == STATUS_DONE:
-        if quality_gate_enabled:
+                needs_architect = _to_bool(entry.get("needs_architect"), False)
+                next_phase = "design" if needs_architect else "implement"
+                _transition_task(
+                    sm,
+                    logger,
+                    task_id=target_task_id,
+                    from_phase=entry_from_phase,
+                    to_phase=next_phase,
+                    loop_count=entry_loop,
+                    assigned_worker=target_worker,
+                    role=ROLE_PLANNER,
+                    signal_dict=signal_dict,
+                    cmd_id=entry_cmd_id,
+                    extra={"review_input_error_count": 0, "routing_policy": entry_routing_policy},
+                )
+                dispatched_task_ids.append(target_task_id)
+            if dispatched_task_ids:
+                _append_dispatch_action(
+                    actions,
+                    role=ROLE_PLANNER,
+                    task_id=task_id,
+                    cmd_id=cmd_id,
+                    pane_id="",
+                    dispatch_mode=DISPATCH_CALL_PLANNER,
+                    affected_task_ids=dispatched_task_ids,
+                )
+            return actions
+
+        if role == ROLE_PLANNER and mission == "error" and status == STATUS_PLANNING_BLOCKER:
             _transition_task(
                 sm,
                 logger,
                 task_id=task_id,
                 from_phase=from_phase,
-                to_phase="quality-gate",
+                to_phase="blocked_planning",
                 loop_count=loop_count,
                 assigned_worker=assigned_worker,
-                role=ROLE_REVIEWER,
+                role=ROLE_PLANNER,
+                signal_dict=signal_dict,
+                cmd_id=cmd_id,
+            )
+            reason = _to_text(signal_dict.get("reason")) or "planning_blocker"
+            _safe_log_escalation(logger, task_id, reason, "oyabun")
+            _append_notify_action(
+                actions,
+                message=f"[orchestrator] planner blocker for {task_id}: {reason}",
+            )
+            return actions
+
+        if role == ROLE_ARCHITECT and mission == "completed" and status == STATUS_DESIGN_READY:
+            _transition_task(
+                sm,
+                logger,
+                task_id=task_id,
+                from_phase=from_phase,
+                to_phase="implement",
+                loop_count=loop_count,
+                assigned_worker=assigned_worker,
+                role=ROLE_ARCHITECT,
                 signal_dict=signal_dict,
                 cmd_id=cmd_id,
                 extra={"review_input_error_count": 0},
             )
-            target_pane = _resolve_target_pane(panes, ROLE_QUALITY_GATE, assigned_worker)
+            target_pane = _resolve_target_pane(panes, ROLE_IMPLEMENTER, assigned_worker)
             _append_dispatch_action(
                 actions,
-                role=ROLE_QUALITY_GATE,
+                role=ROLE_IMPLEMENTER,
                 task_id=task_id,
                 cmd_id=cmd_id,
                 pane_id=target_pane,
-                dispatch_mode=DISPATCH_CALL_ROLE,
+                dispatch_mode=DISPATCH_CALL_ARCHITECT_DONE,
                 affected_task_ids=[task_id],
             )
             return actions
 
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="done",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_REVIEWER,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-            extra={"review_input_error_count": 0},
-        )
-        _append_notify_action(
-            actions,
-            message=f"[orchestrator] review completed for {task_id} (quality gate disabled).",
-        )
-        return actions
+        if role == ROLE_ARCHITECT and mission == "error" and status == STATUS_DESIGN_QUESTIONS:
+            _transition_task(
+                sm,
+                logger,
+                task_id=task_id,
+                from_phase=from_phase,
+                to_phase="blocked_design",
+                loop_count=loop_count,
+                assigned_worker=assigned_worker,
+                role=ROLE_ARCHITECT,
+                signal_dict=signal_dict,
+                cmd_id=cmd_id,
+            )
+            reason = _to_text(signal_dict.get("reason")) or "design_questions"
+            _safe_log_escalation(logger, task_id, reason, "oyabun")
+            _append_notify_action(
+                actions,
+                message=f"[orchestrator] architect question for {task_id}: {reason}",
+            )
+            return actions
 
-    if role == ROLE_REVIEWER and mission == "error" and status == STATUS_REVIEW_INPUT_ERROR:
-        retry_count = _to_int(current_state.get("review_input_error_count"), 0)
-        if retry_count <= 0:
+        if role == ROLE_IMPLEMENTER and mission == "completed" and status == STATUS_DONE:
             _transition_task(
                 sm,
                 logger,
@@ -1243,12 +1276,32 @@ def _apply_transition(
                 to_phase="review",
                 loop_count=loop_count,
                 assigned_worker=assigned_worker,
-                role=ROLE_REVIEWER,
+                role=ROLE_IMPLEMENTER,
                 signal_dict=signal_dict,
                 cmd_id=cmd_id,
-                extra={"review_input_error_count": 1},
+                extra={"review_input_error_count": 0},
             )
-            _append_collect_action(actions, reason="review_input_error", task_id=task_id, cmd_id=cmd_id)
+            if mode == MODE_V2:
+                if _has_pending_implementers(sm, cmd_id):
+                    _log("info", f"waiting for other implementers: cmd_id={cmd_id} task_id={task_id}")
+                    return actions
+                target_pane = _resolve_target_pane(panes, ROLE_REVIEWER, assigned_worker)
+                review_task_ids = _collect_task_ids_by_phase(sm, cmd_id, "review")
+                if task_id and task_id not in review_task_ids:
+                    review_task_ids.append(task_id)
+                if not review_task_ids and task_id:
+                    review_task_ids = [task_id]
+                for review_task_id in sorted(set(review_task_ids)):
+                    _append_dispatch_action(
+                        actions,
+                        role=ROLE_REVIEWER,
+                        task_id=review_task_id,
+                        cmd_id=cmd_id,
+                        pane_id=target_pane,
+                        dispatch_mode=DISPATCH_CALL_ROLE,
+                        affected_task_ids=[review_task_id],
+                    )
+                return actions
             target_pane = _resolve_target_pane(panes, ROLE_REVIEWER, assigned_worker)
             _append_dispatch_action(
                 actions,
@@ -1261,68 +1314,61 @@ def _apply_transition(
             )
             return actions
 
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="blocked_review",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_REVIEWER,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-            extra={"review_input_error_count": retry_count + 1},
-        )
-        reason = _to_text(signal_dict.get("reason")) or "review_input_error_repeated"
-        _safe_log_escalation(logger, task_id, reason, "oyabun")
-        _append_notify_action(
-            actions,
-            message=f"[orchestrator] reviewer input error repeated for {task_id}: {reason}",
-        )
-        return actions
-
-    if role == ROLE_QUALITY_GATE and mission == "completed":
-        if result == RESULT_APPROVE:
+        if role == ROLE_IMPLEMENTER and mission == "error" and status == STATUS_NEEDS_ARCHITECT:
             _transition_task(
                 sm,
                 logger,
                 task_id=task_id,
                 from_phase=from_phase,
-                to_phase="done",
+                to_phase="design",
                 loop_count=loop_count,
                 assigned_worker=assigned_worker,
-                role=ROLE_QUALITY_GATE,
+                role=ROLE_IMPLEMENTER,
                 signal_dict=signal_dict,
                 cmd_id=cmd_id,
-                extra={"review_input_error_count": 0},
             )
-            _append_notify_action(
+            _persist_needs_architect_metadata(
+                queue_dir=queue_dir,
+                task_id=task_id,
+                assigned_worker=assigned_worker,
+                cmd_id=cmd_id,
+            )
+            target_pane = _resolve_target_pane(panes, ROLE_ARCHITECT, assigned_worker)
+            _append_dispatch_action(
                 actions,
-                message=f"[orchestrator] quality-gate approved {task_id}.",
+                role=ROLE_ARCHITECT,
+                task_id=task_id,
+                cmd_id=cmd_id,
+                pane_id=target_pane,
+                dispatch_mode=DISPATCH_CALL_PLANNER,
+                affected_task_ids=[task_id],
             )
             return actions
 
-        if result == RESULT_REWORK:
-            next_loop = loop_count + 1
-            if next_loop > max_rework_loops:
+        if role == ROLE_REVIEWER and mission == "completed" and status == STATUS_DONE:
+            if quality_gate_enabled:
                 _transition_task(
                     sm,
                     logger,
                     task_id=task_id,
                     from_phase=from_phase,
-                    to_phase="blocked_rework",
-                    loop_count=next_loop,
+                    to_phase="quality-gate",
+                    loop_count=loop_count,
                     assigned_worker=assigned_worker,
-                    role=ROLE_QUALITY_GATE,
+                    role=ROLE_REVIEWER,
                     signal_dict=signal_dict,
                     cmd_id=cmd_id,
+                    extra={"review_input_error_count": 0},
                 )
-                reason = f"max_rework_loops_exceeded ({next_loop}>{max_rework_loops})"
-                _safe_log_escalation(logger, task_id, reason, "oyabun")
-                _append_notify_action(
+                target_pane = _resolve_target_pane(panes, ROLE_QUALITY_GATE, assigned_worker)
+                _append_dispatch_action(
                     actions,
-                    message=f"[orchestrator] rework loop exceeded for {task_id}: {reason}",
+                    role=ROLE_QUALITY_GATE,
+                    task_id=task_id,
+                    cmd_id=cmd_id,
+                    pane_id=target_pane,
+                    dispatch_mode=DISPATCH_CALL_ROLE,
+                    affected_task_ids=[task_id],
                 )
                 return actions
 
@@ -1331,48 +1377,163 @@ def _apply_transition(
                 logger,
                 task_id=task_id,
                 from_phase=from_phase,
-                to_phase="implement",
-                loop_count=next_loop,
+                to_phase="done",
+                loop_count=loop_count,
                 assigned_worker=assigned_worker,
-                role=ROLE_QUALITY_GATE,
+                role=ROLE_REVIEWER,
                 signal_dict=signal_dict,
                 cmd_id=cmd_id,
                 extra={"review_input_error_count": 0},
             )
-            target_pane = _resolve_target_pane(panes, ROLE_IMPLEMENTER, assigned_worker)
-            _append_dispatch_action(
+            _append_notify_action(
                 actions,
-                role=ROLE_IMPLEMENTER,
-                task_id=task_id,
-                cmd_id=cmd_id,
-                pane_id=target_pane,
-                dispatch_mode=DISPATCH_CALL_DEFAULT,
-                affected_task_ids=[task_id],
+                message=f"[orchestrator] review completed for {task_id} (quality gate disabled).",
             )
             return actions
 
-    if role == ROLE_QUALITY_GATE and mission == "error" and status == STATUS_GATE_BLOCKED:
-        _transition_task(
-            sm,
-            logger,
-            task_id=task_id,
-            from_phase=from_phase,
-            to_phase="blocked_gate",
-            loop_count=loop_count,
-            assigned_worker=assigned_worker,
-            role=ROLE_QUALITY_GATE,
-            signal_dict=signal_dict,
-            cmd_id=cmd_id,
-        )
-        reason = _to_text(signal_dict.get("reason")) or "gate_blocked"
-        _safe_log_escalation(logger, task_id, reason, "oyabun")
-        _append_notify_action(
-            actions,
-            message=f"[orchestrator] quality-gate blocked for {task_id}: {reason}",
-        )
-        return actions
+        if role == ROLE_REVIEWER and mission == "error" and status == STATUS_REVIEW_INPUT_ERROR:
+            retry_count = _to_int(current_state.get("review_input_error_count"), 0)
+            if retry_count <= 0:
+                _transition_task(
+                    sm,
+                    logger,
+                    task_id=task_id,
+                    from_phase=from_phase,
+                    to_phase="review",
+                    loop_count=loop_count,
+                    assigned_worker=assigned_worker,
+                    role=ROLE_REVIEWER,
+                    signal_dict=signal_dict,
+                    cmd_id=cmd_id,
+                    extra={"review_input_error_count": 1},
+                )
+                _append_collect_action(actions, reason="review_input_error", task_id=task_id, cmd_id=cmd_id)
+                target_pane = _resolve_target_pane(panes, ROLE_REVIEWER, assigned_worker)
+                _append_dispatch_action(
+                    actions,
+                    role=ROLE_REVIEWER,
+                    task_id=task_id,
+                    cmd_id=cmd_id,
+                    pane_id=target_pane,
+                    dispatch_mode=DISPATCH_CALL_ROLE,
+                    affected_task_ids=[task_id],
+                )
+                return actions
 
-    return actions
+            _transition_task(
+                sm,
+                logger,
+                task_id=task_id,
+                from_phase=from_phase,
+                to_phase="blocked_review",
+                loop_count=loop_count,
+                assigned_worker=assigned_worker,
+                role=ROLE_REVIEWER,
+                signal_dict=signal_dict,
+                cmd_id=cmd_id,
+                extra={"review_input_error_count": retry_count + 1},
+            )
+            reason = _to_text(signal_dict.get("reason")) or "review_input_error_repeated"
+            _safe_log_escalation(logger, task_id, reason, "oyabun")
+            _append_notify_action(
+                actions,
+                message=f"[orchestrator] reviewer input error repeated for {task_id}: {reason}",
+            )
+            return actions
+
+        if role == ROLE_QUALITY_GATE and mission == "completed":
+            if result == RESULT_APPROVE:
+                _transition_task(
+                    sm,
+                    logger,
+                    task_id=task_id,
+                    from_phase=from_phase,
+                    to_phase="done",
+                    loop_count=loop_count,
+                    assigned_worker=assigned_worker,
+                    role=ROLE_QUALITY_GATE,
+                    signal_dict=signal_dict,
+                    cmd_id=cmd_id,
+                    extra={"review_input_error_count": 0},
+                )
+                _append_notify_action(
+                    actions,
+                    message=f"[orchestrator] quality-gate approved {task_id}.",
+                )
+                return actions
+
+            if result == RESULT_REWORK:
+                next_loop = loop_count + 1
+                if next_loop > max_rework_loops:
+                    _transition_task(
+                        sm,
+                        logger,
+                        task_id=task_id,
+                        from_phase=from_phase,
+                        to_phase="blocked_rework",
+                        loop_count=next_loop,
+                        assigned_worker=assigned_worker,
+                        role=ROLE_QUALITY_GATE,
+                        signal_dict=signal_dict,
+                        cmd_id=cmd_id,
+                    )
+                    reason = f"max_rework_loops_exceeded ({next_loop}>{max_rework_loops})"
+                    _safe_log_escalation(logger, task_id, reason, "oyabun")
+                    _append_notify_action(
+                        actions,
+                        message=f"[orchestrator] rework loop exceeded for {task_id}: {reason}",
+                    )
+                    return actions
+
+                _transition_task(
+                    sm,
+                    logger,
+                    task_id=task_id,
+                    from_phase=from_phase,
+                    to_phase="implement",
+                    loop_count=next_loop,
+                    assigned_worker=assigned_worker,
+                    role=ROLE_QUALITY_GATE,
+                    signal_dict=signal_dict,
+                    cmd_id=cmd_id,
+                    extra={"review_input_error_count": 0},
+                )
+                target_pane = _resolve_target_pane(panes, ROLE_IMPLEMENTER, assigned_worker)
+                _append_dispatch_action(
+                    actions,
+                    role=ROLE_IMPLEMENTER,
+                    task_id=task_id,
+                    cmd_id=cmd_id,
+                    pane_id=target_pane,
+                    dispatch_mode=DISPATCH_CALL_DEFAULT,
+                    affected_task_ids=[task_id],
+                )
+                return actions
+
+        if role == ROLE_QUALITY_GATE and mission == "error" and status == STATUS_GATE_BLOCKED:
+            _transition_task(
+                sm,
+                logger,
+                task_id=task_id,
+                from_phase=from_phase,
+                to_phase="blocked_gate",
+                loop_count=loop_count,
+                assigned_worker=assigned_worker,
+                role=ROLE_QUALITY_GATE,
+                signal_dict=signal_dict,
+                cmd_id=cmd_id,
+            )
+            reason = _to_text(signal_dict.get("reason")) or "gate_blocked"
+            _safe_log_escalation(logger, task_id, reason, "oyabun")
+            _append_notify_action(
+                actions,
+                message=f"[orchestrator] quality-gate blocked for {task_id}: {reason}",
+            )
+            return actions
+
+        return actions
+    finally:
+        sm.release_lock("transition")
 
 
 def _normalize_task_id_list(raw_value: Any, fallback_task_id: str = "") -> List[str]:
@@ -1850,14 +2011,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queue_dir = _resolve_queue_dir(repo_root, work_dir, session_id, panes)
                 last_work_dir = work_dir
 
-                workers = panes.get("workers")
-                if not isinstance(workers, dict):
-                    _log("warn", f"workers pane map missing in panes file: {panes_path}")
-                elif not tmux_session:
+                monitor_panes = _build_monitor_panes(panes, mode)
+                if not tmux_session:
                     _log("warn", f"tmux session is missing in panes file: {panes_path}")
+                elif not monitor_panes:
+                    if mode == MODE_V2:
+                        _log("warn", f"monitor pane map missing in panes file: {panes_path}")
+                    else:
+                        _log("warn", f"workers pane map missing in panes file: {panes_path}")
                 else:
-                    for worker_id in sorted(workers.keys()):
-                        pane_id = _to_text(workers.get(worker_id))
+                    for _monitor_id, pane_id_value in sorted(monitor_panes.items()):
+                        pane_id = _to_text(pane_id_value)
                         if not pane_id:
                             continue
 

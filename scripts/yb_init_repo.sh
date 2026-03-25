@@ -80,6 +80,17 @@ for prompt in oyabun.md waka.md wakashu.md plan.md; do
   cp "$ORCH_ROOT/prompts/$prompt" "$prompts_dir/$prompt"
 done
 
+# v2 prompts
+v2_prompts_src="$ORCH_ROOT/prompts/v2"
+if [ -d "$v2_prompts_src" ]; then
+  v2_prompts_dst="$prompts_dir/v2"
+  mkdir -p "$v2_prompts_dst"
+  for prompt in "$v2_prompts_src"/*.md; do
+    [ -f "$prompt" ] || continue
+    cp "$prompt" "$v2_prompts_dst/$(basename "$prompt")"
+  done
+fi
+
 templates_dir="$config_dir/templates"
 mkdir -p "$templates_dir"
 cp "$ORCH_ROOT/templates/review-checklist.yaml" "$templates_dir/review-checklist.yaml"

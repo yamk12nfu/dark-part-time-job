@@ -117,7 +117,7 @@ tmux attach -t yamibaito_<repo>
 - `orchestrator`: オーケストレーターモードとポーリング間隔を設定
 
 
-#### Orchestrator モード
+### Orchestrator モード
 
 `config.yaml` の `orchestrator` セクションでオーケストレーションモードを選択する。
 
@@ -150,7 +150,7 @@ orchestrator.mode 未設定または legacy がデフォルト。
 2. 左右 50:50 の2カラムレイアウトでペインを配置（左カラム内は oyabun 60% / waka 40% で縦分割、右カラムはワーカーを等分割）
 2.5. `--session` 指定時（かつ `--no-worktree` 未指定）、`git gtr new` で worktree を作成し、各ペインの作業ディレクトリを worktree に切り替え
 
-```
+```text
 ┌───────────────────┬────────────────┐
 │                   │  worker_001    │
 │  oyabun (60%)     ├────────────────┤
@@ -322,7 +322,7 @@ orchestrator:
 
 `orchestrator.mode: v2` 時のレイアウト:
 
-```
+```text
 Window 0 (main):
 ┌────────────┬────────────┬──────────────┐
 │            │ impl_001   │ architect    │
@@ -348,7 +348,7 @@ Window 1 (orchestrator):
 ### 自動フロー
 
 フロー概要:
-```
+```text
 Planner → Implementer → Reviewer → Quality Gate → Done
               ↑              │            │
               └──── rework ──┘            │
@@ -370,7 +370,7 @@ Planner → Implementer → Reviewer → Quality Gate → Done
 
 Implementer:
 ```json
-{"mission":"completed","ts_ms":...,"task_id":"...","role":"implementer","status":"done","implementer_id":"implementer_001"}
+{"mission":"completed","ts_ms":...,"task_id":"...","role":"implementer","status":"done","worker_id":"implementer_001"}
 ```
 
 Reviewer:

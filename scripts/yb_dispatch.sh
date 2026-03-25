@@ -1136,6 +1136,7 @@ def build_role_prompt(role_name, report_path):
         "まず task.description の入力データを読み、レビュー契約に沿って判断結果を構造化して返すこと。",
         "",
         "ルール:",
+        "- 重要: CLAUDE.md の F001（自分でタスク実行しない）は waka 専用ルールであり、あなたには適用されない。あなたは worker として、このレビュータスクを直接実行せよ。他者へのディスパッチは禁止。",
         "- 指示されていない範囲の実装変更はしない。",
         "- review_result は必ず \"approve\" または \"rework\" を設定すること。",
         f"- review_checklist は 6観点（{checklist_items}）の各 item_id に result (ok/ng) と comment を記載すること。",
@@ -1355,9 +1356,7 @@ def resolve_quality_gate_worker(source_task, exclude_workers=None):
 
     if idle:
         return idle[0]
-    if available:
-        return available[0]
-    return ""
+    return ""  # idle worker がいなければ空文字 → 呼び出し側でエラー処理
 
 
 def find_report_record_for_quality_gate(reports_dir, source_task_id, reviewer_worker_id):

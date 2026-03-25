@@ -61,6 +61,12 @@ class _MemoryStateManager:
             next_state.update(extra)
         self.state["taskState"][task_id] = next_state
 
+    def acquire_lock(self, lock_name):
+        return True
+
+    def release_lock(self, lock_name):
+        pass
+
 
 class _DummyLogger:
     def log_transition(self, **_kwargs):

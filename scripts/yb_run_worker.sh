@@ -75,6 +75,7 @@ fi
 REPO_ROOT="$repo_root" TASK_FILE="$task_file" ORCH_ROOT="$ORCH_ROOT" PANES_SUFFIX="$session_suffix" SESSION_ID="$session_id" YB_QUEUE_DIR="$queue_dir" python3 - <<'PY'
 import os, sys, subprocess, re, time
 import json as json_mod
+import yaml as yaml_mod
 
 # Add scripts/lib to path for agent_config
 _orch_root = os.environ.get("ORCH_ROOT", "")
@@ -167,13 +168,12 @@ if is_v2_mode:
             return None
         return cleaned
 
-    task_id_match = re.search(r'^\s*task_id:\s*(.*?)\s*$', content, re.MULTILINE)
-    signal_phase_match = re.search(r'^\s*phase:\s*(.*?)\s*$', content, re.MULTILINE)
-    worker_match = re.search(r'^\s*assigned_to:\s*(.*?)\s*$', content, re.MULTILINE)
-
-    signal_task_id = _clean_yaml_value(task_id_match.group(1) if task_id_match else None) or "unknown"
-    signal_phase = (_clean_yaml_value(signal_phase_match.group(1) if signal_phase_match else None) or "implement").lower()
-    signal_worker_id = _clean_yaml_value(worker_match.group(1) if worker_match else None)
+    with open(task_file, "r", encoding="utf-8") as f:
+        task_data = yaml_mod.safe_load(f)
+    task_block = task_data.get("task", {}) if isinstance(task_data, dict) else {}
+    signal_task_id = str(task_block.get("task_id", ""))
+    signal_phase = str(task_block.get("phase", "")).lower()
+    signal_worker_id = str(task_block.get("assigned_to", ""))
     fallback_worker_id = os.path.splitext(os.path.basename(task_file))[0]
 
     if signal_phase == "implement":
@@ -201,29 +201,37 @@ if is_v2_mode:
             }
         print(json_mod.dumps(signal), flush=True)
     elif signal_phase == "review":
-        if exit_code == 0:
-            signal = {
-                "mission": "completed",
-                "ts_ms": int(time.time() * 1000),
-                "task_id": signal_task_id,
-                "role": "reviewer",
-                "status": "done",
-                "findings": [],
-                "recommendation": "approve",
-            }
-        else:
-            signal = {
-                "mission": "error",
-                "ts_ms": int(time.time() * 1000),
-                "task_id": signal_task_id,
-                "role": "reviewer",
-                "status": "review_input_error",
-                "reason": f"process exited with code {exit_code}",
-            }
+        agent_recommendation = "approve"
+        if exit_code == 0 and signal_worker_id and queue_dir:
+            report_path = os.path.join(
+                queue_dir, "reports", f"{signal_worker_id}_report.yaml"
+            )
+            if os.path.isfile(report_path):
+                try:
+                    with open(report_path, "r", encoding="utf-8") as rf:
+                        report_content = rf.read()
+                    rec_match = re.search(
+                        r'^\s*(?:recommendation|review_result):\s*["\']?(approve|rework)["\']?',
+                        report_content, re.MULTILINE
+                    )
+                    if rec_match:
+                        agent_recommendation = rec_match.group(1)
+                except Exception:
+                    pass
+        findings_list = []
+        signal = {
+            "mission": "completed",
+            "ts_ms": int(time.time() * 1000),
+            "task_id": signal_task_id,
+            "role": "reviewer",
+            "status": "done",
+            "findings": findings_list,
+            "recommendation": agent_recommendation,
+        }
         print(json_mod.dumps(signal), flush=True)
     elif signal_phase in ("quality_gate", "quality-gate"):
-        agent_result = "approve"
-        agent_reason = "gate passed"
+        agent_result = None
+        agent_reason = ""
         if exit_code == 0:
             # report YAML から実際の判定を読む
             report_path = None
@@ -254,15 +262,29 @@ if is_v2_mode:
                         else:
                             agent_reason = "rework requested by quality gate"
                 except Exception:
-                    pass  # フォールバック: approve
-            signal = {
-                "mission": "completed",
-                "ts_ms": int(time.time() * 1000),
-                "task_id": signal_task_id,
-                "role": "quality-gate",
-                "result": agent_result,
-                "reason": agent_reason,
-            }
+                    pass
+            if agent_result is None:
+                # 判定取得失敗 → fail-closed
+                signal = {
+                    "mission": "error",
+                    "ts_ms": int(time.time() * 1000),
+                    "task_id": signal_task_id,
+                    "role": "quality-gate",
+                    "status": "gate_blocked",
+                    "reason": "quality gate result could not be determined from report",
+                }
+                print(json_mod.dumps(signal), flush=True)
+            else:
+                # 正常取得 → completed シグナル
+                signal = {
+                    "mission": "completed",
+                    "ts_ms": int(time.time() * 1000),
+                    "task_id": signal_task_id,
+                    "role": "quality-gate",
+                    "result": agent_result,
+                    "reason": agent_reason,
+                }
+                print(json_mod.dumps(signal), flush=True)
         else:
             signal = {
                 "mission": "error",
@@ -272,7 +294,7 @@ if is_v2_mode:
                 "status": "gate_blocked",
                 "reason": f"process exited with code {exit_code}",
             }
-        print(json_mod.dumps(signal), flush=True)
+            print(json_mod.dumps(signal), flush=True)
 else:
     try:
         with open(panes_path, "r", encoding="utf-8") as f:

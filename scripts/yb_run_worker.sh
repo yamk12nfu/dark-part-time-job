@@ -72,7 +72,7 @@ if [ ! -f "$task_file" ]; then
   exit 1
 fi
 
-REPO_ROOT="$repo_root" TASK_FILE="$task_file" ORCH_ROOT="$ORCH_ROOT" PANES_SUFFIX="$session_suffix" SESSION_ID="$session_id" python3 - <<'PY'
+REPO_ROOT="$repo_root" TASK_FILE="$task_file" ORCH_ROOT="$ORCH_ROOT" PANES_SUFFIX="$session_suffix" SESSION_ID="$session_id" YB_QUEUE_DIR="$queue_dir" python3 - <<'PY'
 import os, sys, subprocess, re, time
 import json as json_mod
 
@@ -88,6 +88,7 @@ repo_root = os.environ["REPO_ROOT"]
 task_file = os.environ["TASK_FILE"]
 panes_suffix = os.environ.get("PANES_SUFFIX", "")
 session_id = os.environ.get("SESSION_ID", "")
+queue_dir = os.environ.get("YB_QUEUE_DIR", "")
 
 with open(task_file, "r", encoding="utf-8") as f:
     content = f.read()
@@ -174,17 +175,6 @@ if is_v2_mode:
     signal_phase = (_clean_yaml_value(signal_phase_match.group(1) if signal_phase_match else None) or "implement").lower()
     signal_worker_id = _clean_yaml_value(worker_match.group(1) if worker_match else None)
     fallback_worker_id = os.path.splitext(os.path.basename(task_file))[0]
-    resolved_worker_id = signal_worker_id or fallback_worker_id
-    pane_id = ""
-    workers = panes_data.get("workers", {}) if isinstance(panes_data, dict) else {}
-    if isinstance(workers, dict) and resolved_worker_id:
-        worker_pane = workers.get(resolved_worker_id)
-        if isinstance(worker_pane, str):
-            pane_id = worker_pane.strip()
-    if not pane_id and signal_phase in ("quality_gate", "quality-gate") and isinstance(panes_data, dict):
-        quality_gate_pane = panes_data.get("quality_gate") or panes_data.get("quality-gate")
-        if isinstance(quality_gate_pane, str):
-            pane_id = quality_gate_pane.strip()
 
     if signal_phase == "implement":
         if exit_code == 0:
@@ -235,25 +225,36 @@ if is_v2_mode:
         agent_result = "approve"
         agent_reason = "gate passed"
         if exit_code == 0:
-            # エージェント出力から実際の判定を抽出
-            try:
-                cap = subprocess.check_output(
-                    ["tmux", "capture-pane", "-t", pane_id, "-p", "-S", "-50"],
-                    text=True, timeout=5,
-                ) if pane_id else ""
-            except Exception:
-                cap = ""
-            for line in reversed(cap.strip().splitlines()):
-                line = line.strip()
-                if line.startswith("{") and line.endswith("}"):
-                    try:
-                        obj = json_mod.loads(line)
-                        if "result" in obj and obj["result"] in ("approve", "rework"):
-                            agent_result = obj["result"]
-                            agent_reason = obj.get("reason", agent_reason)
-                            break
-                    except json_mod.JSONDecodeError:
-                        continue
+            # report YAML から実際の判定を読む
+            report_path = None
+            if signal_worker_id and queue_dir:
+                report_path = os.path.join(
+                    queue_dir, "reports", f"{signal_worker_id}_report.yaml"
+                )
+            if report_path and os.path.isfile(report_path):
+                try:
+                    with open(report_path, "r", encoding="utf-8") as rf:
+                        report_content = rf.read()
+                    # review_result を正規表現で抽出
+                    result_match = re.search(
+                        r'^\s*review_result:\s*["\']?(approve|rework)["\']?',
+                        report_content, re.MULTILINE
+                    )
+                    if result_match:
+                        agent_result = result_match.group(1)
+                    # rework の場合 reason を抽出
+                    if agent_result == "rework":
+                        reason_match = re.search(
+                            r'^\s*-\s+"(.+)"',
+                            report_content[report_content.find("rework_instructions"):],
+                            re.MULTILINE
+                        ) if "rework_instructions" in report_content else None
+                        if reason_match:
+                            agent_reason = reason_match.group(1)
+                        else:
+                            agent_reason = "rework requested by quality gate"
+                except Exception:
+                    pass  # フォールバック: approve
             signal = {
                 "mission": "completed",
                 "ts_ms": int(time.time() * 1000),
